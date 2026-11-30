@@ -83,7 +83,7 @@ def classify_query_sync(query: str) -> str:
 
 
 class SelfRAGPipeline:
-    """Production-grade Staff GenAI Self-RAG State Graph Orchestrator."""
+    
 
     def __init__(self):
         self.chroma = chroma_service

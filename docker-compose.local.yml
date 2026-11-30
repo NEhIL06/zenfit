@@ -1,0 +1,9 @@
+# Local runtime overrides: allow the AI engine and worker to use their
+# built-in fallback responses when free-tier provider quotas are exhausted.
+services:
+  ai-engine:
+    environment:
+      ENVIRONMENT: development
+  ai-worker:
+    environment:
+      ENVIRONMENT: development

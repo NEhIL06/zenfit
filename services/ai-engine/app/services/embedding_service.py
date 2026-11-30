@@ -9,7 +9,7 @@ import hashlib
 from typing import List
 from app.config import settings
 
-
+# TODO: Remove this function once we have a proper embedding model and there fore add one here 
 def compute_normalized_embedding(text: str, dim: int = 768) -> List[float]:
     """Generates a high-precision normalized vector in 768-dim space.
     Ensures deterministic repeatability for tests and CPU efficiency.

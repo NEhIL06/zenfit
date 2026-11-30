@@ -115,6 +115,11 @@ vi.mock('@/lib/ai-trainer/self-rag', () => ({
 // 1. POST /api/generate-plan
 // ─────────────────────────────────────────────────────────────────────────────
 describe('POST /api/generate-plan — Integration', () => {
+  beforeEach(() => {
+    vi.stubEnv('GEMINI_API_KEY', '')
+    vi.stubEnv('MISTRAL_API_KEY', 'test-key')
+  })
+
   it('validates request body with Zod and returns plan', async () => {
     mockUpdateOne.mockResolvedValueOnce({ upsertedId: 'mock-plan-id' })
 

@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ═══════════════════════════════════════════════════════════════════════════════
 # ZenFit — Production Container Orchestration Stack
 # Implements Phase 5 Specifications (ARCHITECTURE.md Sections 8, 9, 10, 11, 12, 13)
@@ -52,6 +50,8 @@ services:
       dockerfile: Dockerfile
     container_name: zenfit_api_gateway
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
     environment:
       - PORT=8080
       - ENVIRONMENT=production
@@ -100,7 +100,7 @@ services:
       - ENVIRONMENT=production
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - POLLINATIONS_API_KEY=${POLLINATIONS_API_KEY}
-      - TRUSTED_ORIGINS=http://localhost:3000,http://app:3000,http://api-gateway:8080
+      - TRUSTED_ORIGINS=http://localhost:3100,http://api-gateway:8080
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8081/health/live"]
       interval: 15s
@@ -130,12 +130,17 @@ services:
       - ENVIRONMENT=production
       - MISTRAL_API_KEY=${MISTRAL_API_KEY}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.8-flash}
+      - MAX_RETRIES=${MAX_RETRIES:-5}
       - POLLINATIONS_API_KEY=${POLLINATIONS_API_KEY}
       - REDIS_URL=redis://redis:6379
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
       - CHROMA_SERVER_URL=http://chroma:8000
+      - CHROMA_HOST=chroma
+      - CHROMA_PORT=8000
+      - SPEECH_SERVICE_URL=http://speech-service:8081
       - MONGODB_URI=${MONGODB_URI}
-      - MONGODB_DB_NAME=${MONGODB_DB_NAME:-zenfit}
+      - MONGODB_DB_NAME=${MONGODB_DB_NAME:-fitness}
     depends_on:
       redis:
         condition: service_healthy
@@ -168,13 +173,18 @@ services:
     container_name: zenfit_ai_worker
     restart: unless-stopped
     command: ["python", "-m", "app.workers.plan_worker"]
+    healthcheck:
+      disable: true
     environment:
       - ENVIRONMENT=production
       - MISTRAL_API_KEY=${MISTRAL_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.8-flash}
+      - MAX_RETRIES=${MAX_RETRIES:-5}
       - REDIS_URL=redis://redis:6379
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
       - MONGODB_URI=${MONGODB_URI}
-      - MONGODB_DB_NAME=${MONGODB_DB_NAME:-zenfit}
+      - MONGODB_DB_NAME=${MONGODB_DB_NAME:-fitness}
       - PREFETCH_COUNT=2
     depends_on:
       rabbitmq:
@@ -203,10 +213,10 @@ services:
       - PORT=3001
       - NODE_ENV=production
       - MONGODB_URI=${MONGODB_URI}
-      - MONGODB_DB_NAME=${MONGODB_DB_NAME:-zenfit}
+      - MONGODB_DB_NAME=${MONGODB_DB_NAME:-fitness}
       - REDIS_URL=redis://redis:6379
       - JWT_SECRET=${JWT_SECRET}
-      - CORS_ORIGINS=http://localhost:3000,http://app:3000,http://api-gateway:8080
+      - CORS_ORIGINS=http://localhost:3100,http://api-gateway:8080
     depends_on:
       redis:
         condition: service_healthy
@@ -228,10 +238,9 @@ services:
   # 7. Redis TCP Store (Caching, Pub/Sub SSE Hub, Denylist, Rate Limiting)
   # ─────────────────────────────────────────────────────────────────────────────
   redis:
-    image: redis:7-alpine
+    image: redis/redis-stack-server:latest
     container_name: zenfit_redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -283,7 +292,7 @@ services:
     environment:
       - IS_PERSISTENT=TRUE
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v2/heartbeat"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/heartbeat"]
       interval: 20s
       timeout: 10s
       retries: 5

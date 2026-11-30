@@ -6,7 +6,7 @@ Implements Section 7, Section 10.2, and Section 10.4 of ZenFit Architecture Spec
 4. Purges stale user RAG cache in Redis.
 5. Publishes 'job_completed' event to Redis channel 'events:{userId}'.
 6. Enforces STRICT ACK SEQUENCING: basic_ack occurs ONLY AFTER steps 3, 4, and 5 succeed.
-7. Retries up to 3 times with exponential backoff; routes poison pills to q.plans.dlq.
+7. Tries five times total with exponential backoff; routes exhausted jobs to q.plans.dlq.
 """
 
 import json
@@ -114,7 +114,7 @@ class PlanWorker:
         logger.info(f"[PlanWorker] Starting plan generation for job {job_id} (user {user_id})")
 
         # 1. Generate plan via Mistral LLM
-        plan = await mistral_service.generate_plan(details)
+        plan = await mistral_service.generate_plan(details, attempt=job_data.get("retry_count", 0) + 1)
 
         # 2. Write to MongoDB
         self.save_plan_to_db(user_id=user_id, job_id=job_id, form_data=details, plan=plan)
@@ -168,6 +168,18 @@ class PlanWorker:
 
         logger.info(f"[PlanWorker] Consumed message for job {job_id} (Attempt #{retry_count + 1})")
 
+        if retry_count >= self.max_retries:
+            logger.error(f"[PlanWorker] Job {job_id} already exhausted {self.max_retries} attempts. Routing to DLQ.")
+            self.mark_job_failed_in_db(user_id, job_id, "Maximum plan generation attempts exceeded")
+            redis_service.publish_event(user_id, {
+                "type": "job_failed",
+                "job_id": job_id,
+                "error": "Plan generation failed after maximum retries. Please try again.",
+                "timestamp": time.time(),
+            })
+            ch.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
+            return
+
         try:
             # Execute full pipeline (Mistral -> Mongo -> Redis Publish)
             self.process_job(job_data)
@@ -188,7 +200,7 @@ class PlanWorker:
                 # Exponential backoff delay (1s, 2s, 4s...)
                 backoff_sec = 2 ** (retry_count - 1)
                 logger.warning(
-                    f"[PlanWorker] Retrying job {job_id} in {backoff_sec}s (Attempt {retry_count}/{self.max_retries})"
+                    f"[PlanWorker] Retrying job {job_id} in {backoff_sec}s (Attempt {retry_count + 1}/{self.max_retries})"
                 )
                 time.sleep(backoff_sec)
 

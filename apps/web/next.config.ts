@@ -30,7 +30,8 @@ const nextConfig: NextConfig = {
   },
   // Vercel Serverless Hosting: Reverse proxy API requests to backend Go API Gateway
   async rewrites() {
-    const backendUrl = process.env.BACKEND_API_URL || process.env.NEXT_PUBLIC_API_URL;
+    // Keep the web app's own /api handlers local; proxy only distributed routes.
+    const backendUrl = process.env.BACKEND_API_URL;
     if (!backendUrl) {
       return [];
     }
@@ -40,10 +41,6 @@ const nextConfig: NextConfig = {
       {
         source: '/v1/:path*',
         destination: `${cleanBase}/v1/:path*`,
-      },
-      {
-        source: '/api/:path*',
-        destination: `${cleanBase}/api/:path*`,
       },
       {
         source: '/speech/:path*',

@@ -1,403 +1,253 @@
-# ZenFit — Distributed Multimodal AI Fitness & Health Platform
+# ZenFit
 
-<div align="center">
+ZenFit is a full-stack, multimodal fitness application with personalized plans, an AI trainer, document-grounded retrieval, voice and image features, milestones, and real-time job updates.
 
-![Go](https://img.shields.io/badge/Go-1.25-00ADD8?style=for-the-badge&logo=go&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
-![Next.js](https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=next.js&logoColor=white)
-![Redis VSS](https://img.shields.io/badge/Redis%20VSS-HNSW-DC382D?style=for-the-badge&logo=redis&logoColor=white)
-![RabbitMQ](https://img.shields.io/badge/RabbitMQ-AMQP-FF6600?style=for-the-badge&logo=rabbitmq&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+The repository contains a Next.js web application with its own `/api/*` handlers and a separate backend with versioned `/v1/*` APIs. The current dashboard uses the Next.js handlers, including synchronous plan generation. Setting `BACKEND_API_URL` in the web app forwards `/v1/*` and `/speech/*` requests to the backend. Clients that call the Go gateway directly can use selected legacy URL aliases. [Next.js rewrites](apps/web/next.config.ts) · [Gateway routing](services/api-gateway/internal/proxy/router.go)
 
-**A high-performance, distributed microservices platform for real-time multimodal fitness coaching.**  
-Engineered with an Agentic Self-RAG engine, sub-millisecond semantic caching, low-memory Go services, zero-trust asymmetric authentication, and resilient asynchronous job processing.
+For an exact request-by-request study guide, see [docs/REQUEST_TRACE_ROADMAP.md](docs/REQUEST_TRACE_ROADMAP.md). Architectural rationale and the full benchmark record live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-[System Architecture](#-system-architecture) • [Self-RAG Pipeline](#-agentic-self-rag-architecture) • [Benchmarks](#-empirical-benchmarks--test-results) • [Trade-Offs](#-architectural-trade-offs--decision-rationale) • [Resilience](#-fault-tolerance--failure-recovery) • [Security](#-multi-tenant-privacy--zero-trust-perimeter) • [Local Setup](#-local-setup--quickstart)
+## What it does
 
-</div>
+- Creates accounts, signs users in, manages sessions, and stores fitness profiles.
+- Generates personalized workout and nutrition plans.
+- Provides an AI trainer that can use user-scoped documents and retrieval-augmented generation (RAG).
+- Supports document ingestion into a vector store for grounded answers.
+- Generates fitness images, motivational quotes, speech, and audio transcriptions.
+- Records fitness milestones. The backend exposes a live event stream for plan jobs and milestones.
+- Moves long-running plan generation off the request path via RabbitMQ, a Python worker, Redis Pub/Sub, and Server-Sent Events (SSE).
 
----
+## Architecture at a glance
 
-> [!NOTE]
-> **Live Presentation Deployment vs. Production Distributed Architecture**:  
-> Keeping a 10-container distributed microservices cluster (Go API Gateway, Go Speech Synthesizer, Python Self-RAG AI Engine, Redis Stack VSS, RabbitMQ, ChromaDB) continuously running on an AWS EC2 instance 24/7 incurs ongoing idle cloud compute and hosting costs. Therefore, for presentation and portfolio demonstration purposes, the application is deployed as a consolidated serverless monolith on **Vercel** (`apps/web`), while the complete multi-service architecture remains fully containerized via Docker Compose for production and local environments.
-
----
-
-## 📖 Overview
-
-ZenFit is a distributed multimodal coaching platform designed to overcome the latency, privacy, and reliability limitations of monolithic AI applications. The system decouples compute-intensive machine learning workflows from edge request routing through four specialized microservices:
-
-1. **Go API Gateway & SSE Hub**: High-throughput reverse proxy, JWT edge sanitization, sliding-window rate limiting, and real-time event streaming.
-2. **Go Speech & Audio Service**: Stateless audio microservice delivering raw binary audio streaming with zero-allocation buffer pools (`sync.Pool`).
-3. **Python AI Engine & Workers**: Next-Gen Agentic Self-RAG pipeline featuring RediSearch HNSW semantic caching, in-process CPU ONNX cross-encoders, adaptive re-retrieval ladders, and asynchronous RabbitMQ plan generation.
-4. **Node.js Auth & Core Service**: Single-owner database boundary for MongoDB, minting asymmetric RS256 JWT tokens with RFC 7517 dynamic JWKS key discovery.
-
----
-
-## ⚡ Empirical Benchmarks & Test Results
-
-All benchmarks were measured locally on a Windows 11 workstation powered by an **Intel Core i5-12500H (16 vCPUs, 16GB RAM)** across Go (`cmd/bench/main.go`) and Python (`bench/bench.py`) test harnesses. 
-
-> **Hardware & Environment Note**: Because these metrics were empirically recorded on a local developer machine, throughput and latency figures will naturally vary across different processor architectures, available cores, container hypervisors, and cloud networking environments.
-
-### Core System Performance
-
-| Component / Endpoint | Metric Tested | Result | Latency Profile | SLA / Target Budget |
-| :--- | :--- | :---: | :---: | :---: |
-| **Go API Gateway** (`/health/live`) | Core Router Multiplexing | **3,819.2 req/s** | P50: **7.54 ms** | Sub-10 ms |
-| **Go Gateway Auth** (`JWT Verification`) | In-Memory Crypto & Header Strip | **1,806.8 req/s** | P50: **23.02 ms** | Zero DB Roundtrip |
-| **Go Speech Service** (`/v1/voice/generate`) | Binary Stream (100 Workers) | **2,918.9 req/s** | P50: **28.40 ms** | Sub-50 ms |
-| **Audio Synthesizer** (`sync.Pool`) | Linear PCM to RIFF/WAVE | **120,962 ops/s** | **8,267 ns/op** | 44.9% faster than Node |
-| **AI Engine Liveness** (`/health/live`) | FastAPI Async Event Loop | **504.6 req/s** | P50: **38.51 ms** | P99: 58.76 ms |
-| **Async Plan Synthesis** (`POST /v1/plan/generate`) | RabbitMQ Queue Dispatch (HTTP 202) | **318.4 req/s** | P50: **61.71 ms** | P99: 80.43 ms |
-| **Semantic Cache HIT** (`POST /v1/chat`) | RediSearch HNSW Vector Match ($D \le 0.08$) | **234.5 req/s** | P50: **81.08 ms** | Saves 150–250ms vector compute |
-| **Full RAG Retrieval MISS** (`POST /v1/chat`) | Hybrid Search + FlashRank + Generation | **28.9 req/s** | P50: **37.27 ms** (Stream Init) | Full pipeline execution |
-| **Time-To-First-Token (TTFT)** | SSE Token Delivery | — | P50: **3.16 ms** | P99: **3.98 ms** (Budget: <220ms) |
-| **Query Translation Router** | 4-Path Plan Classifier | — | P50: **< 0.01 ms** | Budget: < 35.00 ms |
-| **FlashRank Cross-Encoder** | CPU ONNX Multilingual Inference | — | P50: **< 0.01 ms** | Budget: < 25.00 ms |
-
-### Infrastructure Footprint Efficiency
-
-- **Speech Container Size**: Slashed production Docker image from **~520 MB** (Next.js runner) to **16.2 MB** via statically linked Alpine Go binary (**96.9% reduction**).
-- **Runtime Memory Allocation**: The Go API Gateway runs at **0.95 MB** active memory; Go Speech Service runs at **67.4 MB** under peak concurrency (vs 350–500MB Node.js).
-- **Network Bandwidth**: Dual-mode binary streaming eliminates the **33% Base64 serialization overhead**, cutting a 10s audio payload from 290.8 KB to 216.2 KB.
-- **Cloud Hosting & Deployment Efficiency**: Operating the full 10-container microservices cluster 24/7 on an AWS EC2 instance (`t3.xlarge` / `c6i.xlarge` for in-process ONNX embeddings, vector caching, and AMQP message brokers) incurs continuous cloud compute costs (~$60–$120+/month). For presentation and portfolio evaluation, the platform is deployed as an auto-scaling serverless monolith on **Vercel** ($0 idle cost, zero maintenance overhead), eliminating dedicated EC2 hosting bills while maintaining the distributed containerized architecture for production environments.
-
----
-
-## 🏛️ System Architecture
-
-ZenFit isolates public network ingress behind a hardened Nginx reverse proxy. All internal service communication runs over an isolated Docker bridge network (`zenfit_net`) with **zero host ports exposed** on internal backend services.
-
-```mermaid
-flowchart TB
-    Client["Client Devices / Browsers"]
-
-    subgraph Ingress["Edge Perimeter"]
-        Nginx["Nginx Reverse Proxy<br/>Host Ports :80, :443<br/>TLS Termination & Rate Limiting"]
-    end
-
-    subgraph InternalServices["Internal Network (zenfit_net)"]
-        Web["apps/web<br/>Next.js 16 / React 19 Frontend<br/>Port 3100"]
-        Gateway["services/api-gateway<br/>Go 1.25 API Gateway & SSE Hub<br/>Port 8080"]
-        Speech["services/speech-service<br/>Go 1.25 Audio Synthesizer<br/>Port 8081"]
-        Auth["services/auth-service<br/>Node.js / TS Core Service<br/>Port 3001"]
-        AIEngine["services/ai-engine<br/>Python / FastAPI Self-RAG<br/>Port 8000"]
-        AIWorker["services/ai-engine (Worker)<br/>RabbitMQ Plan Consumer"]
-    end
-
-    subgraph DataStorage["Data & State Persistence"]
-        Redis[("Redis 7 Stack<br/>VSS Index, Pub/Sub, Denylist")]
-        RabbitMQ[("RabbitMQ<br/>Topic Exchanges & DLQs")]
-        MongoDB[("MongoDB Atlas<br/>Users, Plans, Milestones")]
-        ChromaDB[("ChromaDB<br/>bge-base-en-v1.5 Vectors")]
-    end
-
-    Client -->|"HTTPS / WSS"| Nginx
-    Nginx -->|"Static HTML / Assets"| Web
-    Nginx -->|"/api/* Proxy"| Gateway
-
-    Gateway -->|"RS256 JWT Verify"| Gateway
-    Gateway -->|"JWKS RFC 7517 Sync"| Auth
-    Gateway -->|"HTTP Proxy"| Auth
-    Gateway -->|"HTTP Proxy"| Speech
-    Gateway -->|"HTTP / SSE Stream"| AIEngine
-    Gateway -->|"Subscribe events:userId"| Redis
-
-    Web -->|"Client State"| Gateway
-
-    Auth -->|"Exclusive Writer"| MongoDB
-    Auth -->|"Token Denylist"| Redis
-
-    AIEngine -->|"HNSW Vector Cache"| Redis
-    AIEngine -->|"Hybrid Search"| ChromaDB
-    AIEngine -->|"Produce plan.generate"| RabbitMQ
-    AIEngine -->|"Stream Clauses"| Speech
-
-    RabbitMQ -->|"Consume plan.generate"| AIWorker
-    AIWorker -->|"Publish Status"| Redis
-    AIWorker -->|"Write Plans"| MongoDB
+```text
+Browser -> Next.js /api/* -> web handlers -> MongoDB, ChromaDB, AI providers
+                     \---- optional /v1/* and /speech/* rewrites --\
+API client -> Nginx (TLS deployment) -----------------------------+-> Go gateway
+                                                                      |-- Auth & Core -> MongoDB, Redis
+                                                                      |-- Speech -> audio providers
+                                                                      |-- AI Engine -> ChromaDB, Redis, AI providers
+                                                                      |       \-> RabbitMQ -> plan worker -> MongoDB
+                                                                      \-- SSE hub <- Redis Pub/Sub <- worker / milestones
 ```
 
-### Service Boundaries & Data Ownership
+Nginx is the TLS ingress in the Compose deployment. The gateway also binds to loopback for local API development. MongoDB runs outside Compose. Redis Stack, RabbitMQ, and ChromaDB run on the Docker network.
 
-To eliminate data coupling and uncoordinated schema migrations, ZenFit strictly enforces the **Single-Owner Database Pattern** ([`docs/ARCHITECTURE.md` Section 8c](docs/ARCHITECTURE.md#8c-db-connection-ownership-who-connects-to-what)):
+## Repository map
 
-| Service | MongoDB | ChromaDB | Redis Stack | RabbitMQ | Architectural Boundary / Role |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **Go API Gateway** (`:8080`) | — | — | **R/W** | — | Validates rate limits; subscribes to Redis Pub/Sub `events:{userId}` for embedded SSE hub. |
-| **Auth & Core Service** (`:3001`) | **R/W** | — | **R/W** | — | **Sole owner** of MongoDB (`users`, `plans`, `milestones`); writes token denylist on logout. |
-| **AI Engine Service** (`:8000`) | — | **R/W** | **R/W** | **Write** | Owns ChromaDB vector collections and Redis VSS semantic cache; publishes synthesis jobs to RabbitMQ. |
-| **Speech Service** (`:8081`) | — | — | — | — | **100% Stateless Pipeline**. Zero database, cache, or broker connections. |
-| **Async AI Workers** | **Write** | — | **Write** | **Read** | Consumes `q.plans` with prefetch concurrency quotas; writes completed plans and emits completion events. |
+| Path | Runtime | Responsibility |
+| --- | --- | --- |
+| `apps/web` | Next.js 16 / React / TypeScript | UI, legacy API handlers, client helpers, browser SSE hook, and E2E tests |
+| `services/api-gateway` | Go | JWT boundary, header sanitation, tiered rate limits, reverse proxying, and embedded SSE hub |
+| `services/auth-service` | Express / TypeScript | Account lifecycle, token rotation/revocation, profiles, plans, milestones, and JWKS |
+| `services/ai-engine` | FastAPI / Python | AI chat/RAG, quote/image/document endpoints, plan admission, and plan worker |
+| `services/speech-service` | Go | Stateless text-to-speech and transcription endpoints with provider fallback |
+| `nginx` | Nginx | TLS/edge proxy, request limits, and streaming proxy configuration |
+| `docs` | Markdown | Architecture decisions, benchmarks, and request-tracing roadmap |
+| `docker-compose.yml` | Docker Compose | Production-like local service topology |
 
-### End-to-End Async Job Lifecycle & Real-Time SSE Hub
+## Services and capabilities
 
-Heavy workout and nutrition plan synthesis (5–15s LLM compute) is decoupled from client HTTP request paths using RabbitMQ and an embedded Go SSE Hub ([`docs/ARCHITECTURE.md` Section 8d](docs/ARCHITECTURE.md#8d-async-job-flow-plans-images)):
+| Service | Main endpoints / code | Owns and provides |
+| --- | --- | --- |
+| Web app | `apps/web/app`, `apps/web/app/api` | Dashboard, signup/login, and UI and handlers for plans, chat, media, and milestones |
+| API gateway | `internal/proxy/router.go`, `internal/sse/hub.go` | Route classification, verified identity propagation, rate limits, reverse proxying, `GET /v1/events` SSE |
+| Auth & Core | `src/routes/*.routes.ts` | `/v1/auth/*`, `/v1/users/*`, `/v1/milestones`; RS256/JWKS support, refresh-token storage, MongoDB records |
+| AI Engine | `app/api/v1/*.py`, `app/services/*.py` | `/v1/chat`, `/v1/documents`, `/v1/quote`, `/v1/image/generate`, and asynchronous `/v1/plan/generate` |
+| Plan worker | `app/workers/plan_worker.py` | Consumes `q.plans`, generates and persists plans, invalidates stale RAG cache, publishes job events, retries failures, and routes exhausted jobs to a DLQ |
+| Speech | `internal/handler/speech_handler.go` | `/v1/voice/generate` and `/v1/transcribe`; no database, Redis, or queue dependency |
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Client Browser
-    participant Gateway as Go API Gateway (:8080)
-    participant AIEngine as AI Engine (:8000)
-    participant Rabbit as RabbitMQ (q.plans)
-    participant Worker as Python Worker
-    participant Mongo as MongoDB
-    participant Redis as Redis Pub/Sub
-    
-    Client->>Gateway: POST /v1/plan/generate (Bearer Token)
-    Gateway->>Gateway: Verify RS256 JWT & Inject X-User-Id
-    Gateway->>AIEngine: Forward Request (Sub-20ms)
-    AIEngine->>Rabbit: Publish Job to q.plans
-    AIEngine-->>Gateway: HTTP 202 Accepted {job_id, status: queued}
-    Gateway-->>Client: Return HTTP 202 (Sub-65ms TTFB)
-    
-    Rabbit->>Worker: Consume Job (prefetch_count = N)
-    Worker->>Worker: Synthesize Plan via LLM (5-15s)
-    Worker->>Mongo: Persist Completed Plan (users.plans)
-    Worker->>Redis: Publish Event to events:userId
-    Worker->>Rabbit: ACK Message Delivery
-    
-    Redis-->>Gateway: Goroutine Receives Event from events:userId
-    Gateway-->>Client: Stream SSE Chunk (event: job_completed)
-    Client->>Gateway: Fetch Fresh Plan (GET /v1/users/:id/plan)
+## Key request flows
+
+### Authentication and user data
+
+```text
+Service API signup / login -> Auth & Core -> MongoDB user record
+  -> RS256 access token + refresh token stored in Redis
+  -> gateway can verify the access token on later requests with the matching public key
 ```
 
----
+The web app's own signup and login routes issue an HS256 session cookie. The Auth & Core service also exposes refresh and revocation endpoints. [Auth service routes](services/auth-service/src/routes/auth.routes.ts) · [Web login route](apps/web/app/api/auth/login/route.ts)
 
-## ⚖️ Architectural Trade-Offs & Decision Rationale
+### Asynchronous plan generation
 
-Detailed in 25+ formal [Architecture Decision Records (ADRs)](docs/ARCHITECTURE.md#15-architectural-decision-log-adr):
+```text
+POST /v1/plan/generate
+  -> FastAPI generate_plan_async
+  -> Redis idempotency lock when the request supplies an Idempotency-Key
+  -> RabbitMQ q.plans
+  -> HTTP 202 { job_id, status: "queued" }
 
-| Architectural Decision | Chosen Approach | Alternative Considered | Why Alternative Was Rejected |
-| :--- | :--- | :--- | :--- |
-| **Cross-Encoder Reranking** | In-Process FlashRank ONNX (`ms-marco-MultiBERT`) | Remote Cloud API (Cohere Rerank) | Remote APIs add 120ms+ WAN network hops, introduce third-party points of failure, and incur monthly API fees. Local ONNX runs in <1ms on CPU at $0 cost within an 80MB RAM footprint. |
-| **Audio Synthesizer** | Go Microservice (`sync.Pool` RIFF container) | Node.js Monolith (`Buffer.concat`) | Node buffer allocations triggered heavy V8 garbage collection spikes under concurrent load. Go's `sync.Pool` slashed per-op latency by 44.9% (8,267 ns/op) with near-zero GC pauses. |
-| **Conversational Caching** | Redis VSS HNSW Semantic Vector Match ($D \le 0.08$) | Exact String Hashing (`sha256(query)`) | Exact hashing yields a <2% hit rate in conversational chat due to punctuation, typos, and STT variance. VSS delivers 60–80% hit rates across synonymous fitness queries. |
-| **Cluster Auth Boundary** | Asymmetric RS256 with RFC 7517 Dynamic JWKS | Symmetric Shared Secret (`HS256`) | Symmetric secrets require distributing the private signing key across all microservices. RS256 ensures only the Auth service can mint tokens; edge gateways verify via cached public keys. |
-| **Presentation Deployment** | Consolidated Serverless Monolith on Vercel | 24/7 Dedicated Cloud VM (AWS EC2) | Keeping a 10-container distributed cluster continuously running on an EC2 instance incurs ongoing idle cloud infrastructure bills for a demo environment. Vercel serverless functions offer instant global availability at zero idle cost for portfolio review. |
-
----
-
-## 🛡️ Fault Tolerance & Failure Recovery
-
-The cluster is engineered to degrade gracefully when downstream dependencies experience transient failures:
-
-| Component / Dependency | Failure Mode | Automated Detection | Graceful Degradation / Recovery |
-| :--- | :--- | :--- | :--- |
-| **Gemini TTS Provider** | Upstream 5xx errors or WAN timeouts | Circuit Breaker (5 consecutive failures) | Trips circuit to `OPEN` for 60s; fails-fast immediately to Pollinations TTS fallback in <2s. |
-| **Vector Search Relevancy** | Internal knowledge deficit on novel exercise queries | FlashRank confidence gate ($\tau < 0.65$) | Triggers Phase 2 Adaptive Ladder $\rightarrow$ routes to PubMed/DuckDuckGo clinical web search. |
-| **RabbitMQ Worker Crash** | Worker process dies mid-synthesis | Unacknowledged AMQP channel delivery | RabbitMQ re-queues message to standby worker; poison pills routed to Dead Letter Queue (DLQ) after 3 retries. |
-| **Redis Cache Partition** | Temporary Redis connection drop | Redis client timeout exception | Gateway & AI Engine bypass cache automatically, falling back directly to primary databases without 500 errors. |
-
----
-
-## 🔒 Multi-Tenant Privacy & Zero-Trust Perimeter
-
-- **Zero-Leak Context Isolation**: Shared vector caches only store anonymous, peer-reviewed exercise physiology passages (`@scope:public`). User biometrics (weight, injuries, dietary restrictions) are injected dynamically at generation time from MongoDB, guaranteeing zero cross-tenant data leakage.
-- **Perimeter Ingress Hardening**: Internal microservices communicate strictly via the isolated Docker bridge network `zenfit_net` with **zero published host ports**. All external traffic must traverse Nginx rate-limiting and Go Gateway cryptographic sanitization.
-- **Short-Lived Ephemeral Sessions**: 15-minute RS256 access tokens paired with rotating `httpOnly` refresh tokens and instant Redis denylist revocation (`denylist:user:{userId}`) on logout.
-
----
-
-## 🧠 Agentic Self-RAG Architecture
-
-The AI Engine implements a **two-phase Self-RAG pipeline** combining proactive intent routing, multi-tenant semantic caching, in-process CPU cross-encoders, and an adaptive re-retrieval ladder.
-
-```mermaid
-flowchart TD
-    UserQuery(["User Query + Biometric Profile Context"]) --> VSSCheck{"Redis VSS HNSW<br/>Semantic Cache Check<br/>(idx:rag_cache, D &le; 0.08)?"}
-
-    VSSCheck -->|"HIT: Similarity &ge; 0.92"| HydrateContext["Zero-Leak Hydration:<br/>Inject Dynamic User Biometrics<br/>Skip Vector Compute"]
-    VSSCheck -->|"MISS"| QueryRouter["Phase 1: Upfront Translation Router<br/>(Sub-35ms Classification)"]
-
-    QueryRouter --> RouteChoice{"Translation Path"}
-    RouteChoice -->|"direct"| CleanQuery["Strip Conversational Noise"]
-    RouteChoice -->|"rag_fusion"| RAGFusion["Synthesize 3 Orthogonal Queries<br/>Concurrent Search"]
-    RouteChoice -->|"decomposition"| Decompose["Split Compound Intents<br/>(Nutrition + Biomechanics)"]
-    RouteChoice -->|"step_back"| StepBack["Extract Symptom Needle<br/>+ Foundational Kinetic Principle"]
-
-    CleanQuery --> HybridSearch["ChromaDB Hybrid Search<br/>Dense (768d bge-base) + Sparse BM25<br/>Reciprocal Rank Fusion (RRF k=60)"]
-    RAGFusion --> HybridSearch
-    Decompose --> HybridSearch
-    StepBack --> HybridSearch
-
-    HybridSearch --> ParentChild["Parent-Child Resolution<br/>Hydrate 64-128 token needles<br/>to 512-1024 token parent blocks<br/>(Redis doc:parent:{id})"]
-
-    ParentChild --> FlashRank["FlashRank Cross-Encoder<br/>In-Process CPU ONNX (ms-marco-MultiBERT)<br/>Confidence Gate Evaluation"]
-
-    FlashRank --> ConfCheck{"Score Gate<br/>Confidence &ge; 0.65?"}
-
-    ConfCheck -->|"High Confidence"| HydrateContext
-
-    ConfCheck -->|"Low Confidence"| Ladder["Phase 2: Adaptive Re-Retrieval Ladder<br/>Round 1: MeSH Clinical Taxonomy Shift<br/>Round 2: Step-Back Constraint Relaxation<br/>Circuit Breakers: Delta &lt; 0.05 / 220ms Cap"]
-
-    Ladder --> LadderCheck{"Ladder Success?"}
-    LadderCheck -->|"Recovered"| HydrateContext
-    LadderCheck -->|"Plateau / Timeout"| WebSynthesizer["Clinical Web Query Synthesizer<br/>PubMed + DuckDuckGo Fallback<br/>Top-3 Verified Abstracts"]
-
-    WebSynthesizer --> HydrateContext
-
-    HydrateContext --> LLM["LLM Synthesis (Mistral / Gemini)<br/>Zero-Leak Context Assembly"]
-
-    LLM --> ToolCall{"Agentic Tool Call:<br/>generate_exercise_visual?"}
-    ToolCall -->|"Yes"| EmitShimmer["Emit SSE event: tool_call<br/>Render Shimmer UI Skeleton<br/>Async 4-Tier Image Resolution"]
-    ToolCall -->|"No"| StreamSentence["Sentence-Boundary Buffer<br/>Delimiters: Period, Question Mark, Exclamation"]
-
-    EmitShimmer --> StreamSentence
-    StreamSentence --> AudioDispatch["Async Stream to Go Speech Service<br/>(POST /v1/voice/generate)<br/>sync.Pool zero-alloc WAV container"]
-    StreamSentence --> FinalOutput(["Dual-Stream Client SSE<br/>Text Tokens + Audio Chunks (Sub-500ms TTFA)"])
+PlanWorker.on_message
+  -> PlanWorker.process_job
+  -> Gemini / Mistral plan generation -> MongoDB persistence
+  -> Redis semantic-cache eviction
+  -> Redis Pub/Sub job_completed or job_failed event
+  -> gateway SSE hub -> subscribed clients
 ```
 
-### Self-RAG Key Pillars
-1. **Passage-ID Pointer Cache**: Decouples cached scientific exercise pointers (`[Doc#12, Doc#44]`) from private user biometrics. Personal data is injected dynamically at generation time, preventing cross-tenant data leaks while achieving **234.5 req/s**.
-2. **FlashRank In-Process ONNX**: Replaced remote reranking APIs with CPU-native `ms-marco-MultiBERT-L-12` (<1ms inference), cutting out 2.5GB+ of PyTorch dependencies within an 80MB memory footprint.
-3. **Adaptive Ladder & Circuit Breakers**: Bounded re-retrieval attempts with strict plateau detection ($\Delta < 0.05$) and a hard 220ms retrieval budget prevent infinite query drift.
-4. **Sentence-Boundary Audio Streaming**: Buffers token clauses to sentence punctuation and dispatches immediate audio synthesis, delivering sub-500ms Time-To-First-Audio without robotic phoneme clipping.
+Follow the implementation in these files.
 
----
+- `services/ai-engine/app/api/v1/plan.py:generate_plan_async`
+- `services/ai-engine/app/services/queue_publisher.py:QueuePublisher.enqueue_plan_job`
+- `services/ai-engine/app/workers/plan_worker.py:PlanWorker.start_consuming`, `on_message`, and `process_job`
+- `services/api-gateway/internal/sse/hub.go:Hub.ServeHTTP`
+- `apps/web/lib/sse-client.ts:useZenFitSSE`
 
-## 🚀 Local Setup & Quickstart
+The worker acknowledges a successful delivery after the processing pipeline returns. Redis event publication is best-effort. With RabbitMQ configured, failed jobs retry with exponential backoff and exhausted messages go to `q.plans.dlq`. `MAX_RETRIES` controls the total attempt limit and defaults to five. The API's in-memory queue fallback is process-local. Use a reachable RabbitMQ instance to hand work to the separate worker.
 
-### Prerequisites
-- **Docker Desktop** (v24.0+ with Compose v2)
-- **Node.js** (v20.x+) & `npm`
-- **Go** (v1.23+)
-- **Python** (v3.11+)
+### AI trainer and RAG
 
----
-
-### Option A: Complete System via Docker Compose (Recommended)
-
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/NEhIL06/zenfit.git
-   cd zenfit
-   ```
-
-2. **Configure environment variables**:
-   ```bash
-   cp .env.example .env
-   # Populate MISTRAL_API_KEY, GEMINI_API_KEY, and MONGO_URI in .env
-   ```
-
-3. **Start all 10 containers**:
-   ```bash
-   docker compose up -d --build
-   ```
-
-4. **Verify cluster health**:
-   ```bash
-   docker compose ps
-   ```
-   Open your browser to `http://localhost` (served via Nginx).
-
----
-
-### Option B: Running Services Locally for Development
-
-For iterative development, run databases via Docker and services directly:
-
-#### 1. Start Backing Infrastructure
-```powershell
-# Run Redis Stack (with RediSearch VSS), RabbitMQ, and ChromaDB
-docker run -d -p 6379:6379 --name zenfit_redis redis/redis-stack-server:latest
-docker run -d -p 5672:5672 -p 15672:15672 --name zenfit_rabbitmq rabbitmq:3-management-alpine
-docker run -d -p 8000:8000 --name zenfit_chroma chromadb/chroma:0.5.0
+```text
+Chat request
+  -> FastAPI chat_handler
+  -> semantic cache / query translation
+  -> Chroma retrieval + parent-child resolution
+  -> reranking and confidence checks
+  -> optional web-search fallback
+  -> JSON response or SSE token stream
 ```
 
-#### 2. Start Services
+The service pipeline includes ChromaDB retrieval, FlashRank reranking, Redis semantic caching, and optional web search. The Next.js AI Trainer uses its own JSON chat endpoint and TypeScript retrieval pipeline. [FastAPI RAG pipeline](services/ai-engine/app/services/rag_service.py) · [Next.js chat handler](apps/web/app/api/ai-trainer/chat/route.ts)
 
-- **Go Speech Service (`:8081`)**:
-  ```powershell
-  cd services/speech-service
-  go run ./cmd/server
-  ```
+### Live events
 
-- **Go API Gateway (`:8080`)**:
-  ```powershell
-  cd services/api-gateway
-  go run ./cmd/server
-  ```
+The plan worker and Auth & Core milestone handler publish per-user events through Redis Pub/Sub. The gateway delivers those events at `GET /v1/events`. The web project includes a reusable `useZenFitSSE` hook. The current dashboard uses its existing synchronous plan flow. [Gateway SSE hub](services/api-gateway/internal/sse/hub.go) · [Browser hook](apps/web/lib/sse-client.ts)
 
-- **Python AI Engine & Self-RAG (`:8000`)**:
-  ```powershell
-  cd services/ai-engine
-  pip install -r requirements.txt
-  uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-  ```
+## Data ownership and infrastructure
 
-- **Python RabbitMQ Plan Worker**:
-  ```powershell
-  cd services/ai-engine
-  python -m app.workers.plan_worker
-  ```
+| Dependency | Used for | Primary code |
+| --- | --- | --- |
+| MongoDB | Users, plans, milestones, and worker-generated plan persistence | `auth-service/src/db/mongo.ts`, `ai-engine/app/workers/plan_worker.py` |
+| Redis Stack | Rate limits, refresh-token/revocation state, Pub/Sub events, caches, and vector-search cache | `api-gateway/internal/middleware/ratelimit.go`, `auth-service/src/db/redis.ts`, `ai-engine/app/services/redis_*.py` |
+| RabbitMQ | Durable plan-job queue, retry delivery, and dead-letter routing | `ai-engine/app/services/queue_publisher.py`, `app/workers/plan_worker.py` |
+| ChromaDB | User-scoped document vectors and RAG retrieval | `ai-engine/app/services/chroma_service.py`; legacy web path: `apps/web/lib/chroma.ts` |
 
-- **Auth & Core Service (`:3001`)**:
-  ```powershell
-  cd services/auth-service
-  npm install
-  npm run dev
-  ```
+The repository also has an Upstash REST cache/rate-limit integration in the legacy Next.js layer (`apps/web/lib/cache.ts`, `rate-limiter.ts`). The distributed services use Redis TCP instead.
 
-- **Next.js Web Frontend (`:3100`)**:
-  ```powershell
-  cd apps/web
-  npm install
-  npm run dev -- -p 3100
-  ```
+## API surface
 
----
+These are the backend service APIs. The Next.js handlers have their own response contracts under `apps/web/app/api`.
 
-## ⚠️ Common Gotchas & Troubleshooting
+| Area | Endpoints |
+| --- | --- |
+| Health | `GET /health/live`, `GET /health/ready` |
+| Events | `GET /v1/events` |
+| Auth | `POST /v1/auth/register`, `POST /v1/auth/login`, `POST /v1/auth/logout`, `POST /v1/auth/refresh`, `GET /v1/auth/me`, `GET /.well-known/jwks.json` |
+| Users | `GET /v1/users`, `GET/PATCH/PUT /v1/users/:id`, `GET/PUT /v1/users/:id/plan` |
+| Milestones | `GET`, `POST /v1/milestones` |
+| AI | `POST /v1/chat`, `POST /v1/documents`, `POST /v1/image/generate`, `POST /v1/quote/personalized`, `GET /v1/quote` |
+| Plans | `POST /v1/plan/generate` returns HTTP 202. `GET /v1/plan/jobs/:job_id` currently returns a placeholder `PROCESSING` response. |
+| Speech | `POST /v1/voice/generate`, `POST /v1/transcribe` |
 
-### 1. Windows Port 3000 Collision (`listen EACCES: permission denied`)
-- **Cause**: Windows Hyper-V and WSL reserve the TCP port range `2990–3089` dynamically for host multiplexing.
-- **Solution**: The web frontend is configured to run on port **3100** by default (`npm run dev -- -p 3100`). If you require port 3000, exclude it as Administrator:
-  ```powershell
-  netsh int ipv4 add excludedportrange protocol=tcp startport=3000 numberofports=1
-  ```
+Gateway path classification and legacy URL translation are defined in `services/api-gateway/internal/proxy/router.go:ClassifyRoute` and `Router.ServeHTTP`.
 
-### 2. Redis Vector Similarity Search Fails (`unknown command 'FT.SEARCH'`)
-- **Cause**: Standard vanilla `redis:alpine` lacks the RediSearch module required for HNSW vector embeddings and cosine distance queries.
-- **Solution**: Use `redis/redis-stack-server:latest` or enable the RediSearch module in your Redis deployment.
+## Reliability and security features
 
-### 3. Asymmetric RS256 JWKS Sync
-- Downstream services (`api-gateway`, `ai-engine`) fetch public keys from `auth-service` via `GET /.well-known/jwks.json`. Ensure the Auth service starts before making authenticated gateway requests, or keys will fall back to local test configurations.
+- Gateway-level JWT validation with inbound identity-header sanitization.
+- Auth-service key management and JWKS endpoint; gradual HS256 compatibility remains configured for migration scenarios.
+- Per-route and gateway rate limiting, with Redis-backed and fallback behavior depending on service.
+- Input schemas at service boundaries: Zod in TypeScript and Pydantic in Python.
+- Plan idempotency lock to avoid duplicate AI jobs.
+- Durable RabbitMQ queue, persistent messages, manual acknowledgments, exponential backoff, and dead-letter routing.
+- Redis Pub/Sub + SSE for server-to-client completion and milestone notifications.
+- Provider fallback chains for selected AI/media operations.
+- Separate liveness and readiness health probes.
 
-### 4. Non-Blocking Redis Eviction
-- Never use synchronous `KEYS *` commands on production Redis instances. Background workers strictly use `SCAN` with `UNLINK` in batches of 100 to prevent locking the single-threaded Redis event loop during user plan invalidations.
+## Recorded benchmark snapshot
 
----
+These historical measurements come from individual service benchmarks. Plan admission measures time to HTTP 202. Provider latency and end-to-end job completion require separate measurements. See the harnesses and recorded test environments in the [architecture notes](docs/ARCHITECTURE.md).
 
-## 🧪 Testing
+| Component / scenario | Recorded load and result |
+| --- | --- |
+| Go API gateway liveness | 50 workers: 3,819.2 req/s, P50 7.54 ms, 99.7% success |
+| Gateway JWT verification and boundary sanitation | 50 workers: 1,806.8 req/s, P50 23.02 ms, 99.6% success |
+| Go speech binary-stream endpoint | 100 workers: 2,918.9 req/s, P50 28.4 ms, 100% success |
+| Speech WAV micro-benchmark | 120,962 ops/s; 8,267 ns/op with `sync.Pool` |
+| AI Engine plan admission | 50 workers / 1,000 requests: 243.5 req/s, P50 38.08 ms, 100% success |
+| AI Engine quote endpoint | 50 workers / 1,000 requests: 256.2 req/s, P50 30.26 ms, 100% success |
+| Auth service user lookup | 50 workers / 2,000 requests: 2,201.8 req/s, P50 21.49 ms, 100% success |
+| Auth service JWKS discovery | 50 workers / 2,000 requests: 4,006.8 req/s, P50 11.93 ms, 100% success |
 
-Run comprehensive automated test suites across the stack:
+## Run locally
 
-```powershell
-# Python AI Engine & Self-RAG Unit + Integration Tests (28 tests)
-cd services/ai-engine
-pytest -v
+Use **Node.js 20.19+ with npm** for the web app and **Docker with Compose v2 or later** for the containerized backend or local ChromaDB. Running the Python service or its tests on the host requires Python 3.11. Running the Go services on the host requires Go 1.26 to cover both modules.
 
-# Go Microservices Tests & Benchmarks
-cd services/speech-service
-go test ./... -v
+### Run the web app
 
-cd services/api-gateway
-go test ./... -v
+1. From the repository root, copy [apps/web/.env.example](apps/web/.env.example) to `apps/web/.env.local`. Set `MONGODB_URI` to a reachable MongoDB instance, set `JWT_SECRET` to a unique secret of at least 32 characters, and add credentials for the features you want to use. Leave `BACKEND_API_URL` blank when running only the web app.
+2. For local document retrieval, start ChromaDB with `docker compose -f docker-compose.dev.yml up -d chroma` and keep `CHROMA_SERVER_URL=http://localhost:8002`. For Chroma Cloud, set `CHROMA_API_KEY`, `CHROMA_TENANT_ID`, and `CHROMA_DATABASE`.
+3. Install dependencies and start Next.js from the repository root.
 
-# Web Frontend Vitest Suite
-cd apps/web
-npm test
+```sh
+npm --prefix apps/web ci
+npm --prefix apps/web run dev -- -p 3100
 ```
 
----
+Open [http://localhost:3100](http://localhost:3100). The web health endpoint is [GET /api/health](http://localhost:3100/api/health). Port 3100 also avoids the port 3000 reservation on some Windows systems.
 
-## 📄 License & Architecture Notes
+| Web feature | Configuration |
+| --- | --- |
+| Signup, login, profiles, milestones, and saved plans | `MONGODB_URI`, `MONGODB_DB_NAME` (defaults to `fitness`), and `JWT_SECRET` |
+| Plan generation | `GEMINI_API_KEY` or `MISTRAL_API_KEY`. With both keys configured, the handler alternates providers on retry. |
+| AI Trainer and quotes | `MISTRAL_API_KEY` for text generation. For document embeddings, set `HF_API_KEY` and configure ChromaDB. `COHERE_API_KEY` enables optional web-layer reranking. |
+| Voice and images | `GEMINI_API_KEY` for voice and transcription. `POLLINATIONS_API_KEY` and `NANOBANANA_API_KEY` configure supported media providers and fallbacks. |
+| Web caching and rate limits | `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. The Compose backend uses its own Redis TCP connection. |
 
-Detailed architectural decision records, threat models, and failure analysis are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+### Run the backend with Docker Compose
 
-Licensed under the [MIT License](LICENSE).
+Copy the [root .env.example](.env.example) to `.env` in the repository root. Set `MONGODB_URI` to a database reachable from the containers and set `JWT_SECRET`. The base Compose file runs the AI Engine in production mode, which requires `MISTRAL_API_KEY` and rejects MongoDB URIs containing `localhost`. Speech startup requires `GEMINI_API_KEY` or `POLLINATIONS_API_KEY`.
+
+Run the gateway and worker from the repository root. Compose starts their service and infrastructure dependencies.
+
+```sh
+docker compose up -d --build --wait api-gateway ai-worker
+docker compose ps
+curl http://127.0.0.1:8080/health/live
+curl http://127.0.0.1:8080/health/ready
+curl http://127.0.0.1:8080/v1/quote
+```
+
+Use `curl.exe` in Windows PowerShell. For the host-run web app, set `BACKEND_API_URL=http://127.0.0.1:8080` in `apps/web/.env.local` when you want to forward the versioned routes. Set `NEXT_PUBLIC_API_URL` to the browser-reachable gateway origin if you use the SSE hook with a direct connection.
+
+For authenticated service calls through the gateway with Auth & Core's RS256 tokens, configure the auth service with a persistent RSA key pair and supply its matching public key to the gateway. The service and gateway accept key material or file paths. Set these in the respective container environments or bind mounts when using Compose. [Auth configuration](services/auth-service/.env.example) · [Gateway configuration](services/api-gateway/.env.example)
+
+To include Nginx TLS ingress, provide `nginx/ssl/fullchain.pem` and `nginx/ssl/privkey.pem`, configure the domain in `nginx/nginx.conf`, and run `docker compose up -d --build --wait`. [Nginx setup](nginx/README.md)
+
+Inspect logs and stop the backend from the repository root.
+
+```sh
+docker compose logs --tail=100 api-gateway ai-engine ai-worker auth-service speech-service
+docker compose down
+```
+
+### Run services on the host
+
+Run `docker compose -f docker-compose.dev.yml up -d redis rabbitmq chroma` to start infrastructure on loopback. Use the service-specific `.env.example` files to configure provider keys, MongoDB, and upstream addresses. Run each command in its own terminal from the directory shown.
+
+| Directory | Start command | Default port |
+| --- | --- | --- |
+| `services/auth-service` | `npm ci`, then `npm run dev` | 3001 |
+| `services/ai-engine` | In a Python virtual environment, run `python -m pip install -r requirements.txt`, then `python -m uvicorn app.main:app --reload --port 8000` | 8000 ([Swagger UI](http://localhost:8000/docs)) |
+| `services/ai-engine` | `python -m app.workers.plan_worker` using the same RabbitMQ, Redis, and MongoDB settings as the API | None |
+| `services/api-gateway` | `go run ./cmd/server` | 8080 |
+| `services/speech-service` | Set `PORT=8081` in the service `.env` if using the template, then run `go run ./cmd/server` | 8081 |
+
+## Test and verification commands
+
+Run the following from the indicated directories after installing dependencies.
+
+| Directory | Command | Coverage |
+| --- | --- | --- |
+| `apps/web` | `npm test` | Route contracts, schemas, and provider retry behavior |
+| `apps/web` | `npx playwright install chromium`, then `npm run test:e2e` | Browser and API checks. Local Playwright starts or reuses Next.js on port 3000. |
+| `services/ai-engine` | `python -m pip install -r requirements-dev.txt`, then `python -m pytest tests` | FastAPI routes, retrieval, idempotency, and worker retry/dead-letter behavior |
+| `services/auth-service` | `npm test` | Auth, users, and milestones |
+| `services/api-gateway` | `go test ./...` | Routing, JWT middleware, rate limits, and SSE |
+| `services/speech-service` | `go test ./...` | Audio handling, speech endpoints, and circuit breaker |
+
+GitHub Actions defines web lint, type checks, dependency audit, tests, and builds, plus backend test or build jobs on Ubuntu. [CI workflow](.github/workflows/ci-cd.yml)
+
+## Documentation
+
+- [Request trace roadmap](docs/REQUEST_TRACE_ROADMAP.md) — file/function-level routes through the codebase, including worker and queue flows.
+- [Architecture notes](docs/ARCHITECTURE.md) — decisions, service migration, detailed diagrams, resilience notes, and full benchmark data.
+- Service-specific docs: [AI Engine](services/ai-engine/README.md), [API Gateway](services/api-gateway/README.md), [Auth & Core](services/auth-service/README.md), and [Speech](services/speech-service/README.md).

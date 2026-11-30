@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ─────────────────────────────────────────────────────────────────
 # ZenFit Local Development Environment (ADR 15.10)
 # Orchestrates backing stores & local dev edge proxy
@@ -8,13 +6,12 @@ version: "3.9"
 
 services:
   # ─────────────────────────────────────
-  # Local Redis (TCP Pub/Sub & Rate Limit)
+  # Local Redis Stack (TCP Pub/Sub, Rate Limit, RediSearch VSS)
   # ─────────────────────────────────────
   redis:
-    image: redis:7-alpine
+    image: redis/redis-stack-server:latest
     container_name: zenfit_dev_redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
@@ -52,14 +49,14 @@ services:
     container_name: zenfit_dev_chroma
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8002:8000"
     volumes:
       - chroma_dev_data:/chroma/.chroma/index
     environment:
       - IS_PERSISTENT=TRUE
       - ANONYMIZED_TELEMETRY=FALSE
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v2/heartbeat"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/heartbeat"]
       interval: 15s
       timeout: 5s
       retries: 3

@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     MISTRAL_API_KEY: Optional[str] = Field(default=None, alias="MISTRAL_API_KEY")
     MISTRAL_MODEL: str = Field(default="mistral-small-latest", alias="MISTRAL_MODEL")
     GEMINI_API_KEY: Optional[str] = Field(default=None, alias="GEMINI_API_KEY")
-    GEMINI_MODEL: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
+    GEMINI_MODEL: str = Field(default="gemini-3.8-flash", alias="GEMINI_MODEL")
     NANOBANANA_API_KEY: Optional[str] = Field(default=None, alias="NANOBANANA_API_KEY")
     POLLINATIONS_API_KEY: Optional[str] = Field(default=None, alias="POLLINATIONS_API_KEY")
     POLLINATIONS_IMAGE_MODEL: str = Field(default="turbo", alias="POLLINATIONS_IMAGE_MODEL")
@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     PLAN_DLQ: str = "q.plans.dlq"
     PLAN_EXCHANGE: str = "zenfit.exchange"
     PREFETCH_COUNT: int = Field(default=5, alias="PREFETCH_COUNT")
-    MAX_RETRIES: int = Field(default=3, alias="MAX_RETRIES")
+    MAX_RETRIES: int = Field(default=5, alias="MAX_RETRIES")
 
     # Circuit Breaker Configuration
     CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = 5

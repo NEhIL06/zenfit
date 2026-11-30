@@ -19,7 +19,7 @@ export async function connectToDatabase() {
       serverSelectionTimeoutMS: 5000,
     })
     await client.connect()
-    db = client.db("fitness")
+    db = client.db(process.env.MONGODB_DB_NAME || "fitness")
     console.log("[v0] Connected to MongoDB")
     return { client, db }
   } catch (error) {

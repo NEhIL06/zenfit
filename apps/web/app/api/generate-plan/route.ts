@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server"
 import { connectToDatabase } from "@/lib/mongodb"
 import { getMistralClient } from "@/lib/mistral"
+import { GoogleGenAI } from "@google/genai"
+import { generatePlanWithRetry, PlanProviderError } from "@/lib/plan-retry"
 import { clearPattern, CacheKeys } from "@/lib/cache"
 import { isQuotaExceededError, toSafeErrorMessage } from "@/lib/error-handler"
 import { requireAuthUser } from "@/lib/api-security"
@@ -141,29 +143,36 @@ OUTPUT FORMAT (JSON Object ONLY):
   ]
 }`
 
-    // 4. Structured JSON Output from Mistral Client
-    const ai = getMistralClient()
-    const response = await ai.chat.complete({
-      model: "mistral-small-latest",
-      messages: [{ role: "user", content: prompt }],
-      responseFormat: { type: "json_object" },
-    })
-
-    const responseText = response.choices[0]?.message?.content?.toString() ?? ""
-
-    // Wrap JSON.parse — Mistral (especially smaller models under load) can return
-    // malformed or truncated JSON. An unhandled SyntaxError here becomes a
-    // cryptic 500; returning a 502 with a clear message is far better UX.
-    let plan: unknown
-    try {
-      plan = JSON.parse(responseText)
-    } catch {
-      console.error("[Plan API] Mistral returned non-JSON response:", responseText.slice(0, 200))
-      return NextResponse.json(
-        { error: "The AI returned an invalid response. Please try again." },
-        { status: 502 }
-      )
+    // 4. Gemini first, then alternate providers. Five attempts total.
+    const providers: Array<{ name: string; generate: () => Promise<unknown> }> = []
+    if (process.env.GEMINI_API_KEY) {
+      providers.push({
+        name: "gemini",
+        generate: async () => {
+          const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! })
+          const response = await ai.models.generateContent({
+            model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
+            contents: prompt,
+            config: { responseMimeType: "application/json" },
+          })
+          return JSON.parse(response.text || "")
+        },
+      })
     }
+    if (process.env.MISTRAL_API_KEY) {
+      providers.push({
+        name: "mistral",
+        generate: async () => {
+          const response = await getMistralClient().chat.complete({
+            model: "mistral-small-latest",
+            messages: [{ role: "user", content: prompt }],
+            responseFormat: { type: "json_object" },
+          })
+          return JSON.parse(response.choices[0]?.message?.content?.toString() || "")
+        },
+      })
+    }
+    const plan = await generatePlanWithRetry(providers)
 
     // 5. Store Plan in MongoDB
     let planToReturn: unknown = plan
@@ -230,6 +239,15 @@ OUTPUT FORMAT (JSON Object ONLY):
 
   } catch (error: unknown) {
     logger.error({ err: toSafeErrorMessage(error) }, '[Plan API] Unhandled error')
+    if (error instanceof PlanProviderError) {
+      return NextResponse.json(
+        {
+          error: error.status === 429 ? "QUOTA_EXCEEDED" : "PLAN_GENERATION_UNAVAILABLE",
+          message: "Plan generation failed after 5 attempts. Please try again later.",
+        },
+        { status: error.status === 429 ? 429 : 503 }
+      )
+    }
     const err = error as { status?: number; message?: string }
     if (isQuotaExceededError(err?.status, err)) {
       return NextResponse.json(

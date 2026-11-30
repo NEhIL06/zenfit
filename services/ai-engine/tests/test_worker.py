@@ -2,11 +2,11 @@
 Verifies:
 - Async job processing (Mistral -> Mongo -> Cache Purge -> Redis Pub/Sub)
 - Strict ACK sequencing (Section 10.2 / Checklist P1)
-- 3x exponential retry backoff and Dead-Letter Queue (DLQ) poison-pill routing
+- Five total attempts with exponential backoff and Dead-Letter Queue (DLQ) routing
 """
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from app.workers.plan_worker import PlanWorker
 from app.services.redis_service import redis_service
 
@@ -77,15 +77,15 @@ def test_worker_on_message_strict_ack_sequencing():
 
 
 def test_worker_poison_pill_max_retries_routes_to_dlq():
-    """Verifies that a message failing after 3 attempts routes to DLQ and publishes failure event."""
+    """Verifies that a message already past the five-attempt limit goes to the DLQ."""
     worker = PlanWorker()
-    worker.max_retries = 3
+    worker.max_retries = 5
 
     job_payload = {
         "job_id": "job_poison_pill",
         "user_id": "usr_poison_1",
         "details": {},  # Will cause failure or mock error
-        "retry_count": 3,  # Already hit max retries
+        "retry_count": 5,  # Already hit max attempts
     }
 
     # Force error by mocking process_job to throw
@@ -102,3 +102,33 @@ def test_worker_poison_pill_max_retries_routes_to_dlq():
 
     # Must reject without requeuing (routes to DLQ)
     mock_ch.basic_reject.assert_called_once_with(delivery_tag=999, requeue=False)
+    worker.process_job.assert_not_called()
+
+
+def test_worker_stops_after_five_attempts_with_exponential_backoff():
+    worker = PlanWorker()
+    worker.max_retries = 5
+    worker.process_job = MagicMock(side_effect=RuntimeError("provider unavailable"))
+    worker.mark_job_failed_in_db = MagicMock()
+    channel = MagicMock()
+    method = MagicMock()
+    method.delivery_tag = 101
+    body = json.dumps({
+        "job_id": "job_retry_test",
+        "user_id": "usr_retry_test",
+        "details": {},
+        "retry_count": 0,
+    }).encode("utf-8")
+
+    with patch("app.workers.plan_worker.time.sleep") as sleep, patch.object(redis_service, "publish_event"):
+        for _ in range(5):
+            channel.reset_mock()
+            worker.on_message(channel, method, MagicMock(), body)
+            if channel.basic_publish.called:
+                body = channel.basic_publish.call_args.kwargs["body"].encode("utf-8")
+
+    assert worker.process_job.call_count == 5
+    assert [call.args[0] for call in sleep.call_args_list] == [1, 2, 4, 8]
+    channel.basic_reject.assert_called_once_with(delivery_tag=101, requeue=False)
+    channel.basic_publish.assert_not_called()
+    worker.mark_job_failed_in_db.assert_called_once()

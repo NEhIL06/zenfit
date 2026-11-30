@@ -4,6 +4,7 @@ Encapsulates prompt engineering, JSON schema formatting, retries, and circuit br
 
 import json
 import re
+import httpx
 from typing import Dict, Any, Optional
 try:
     from mistralai.client import Mistral
@@ -146,14 +147,38 @@ OUTPUT FORMAT (JSON Object ONLY, with NO extra markdown or formatting):
   ]
 }}"""
 
-    async def generate_plan(self, profile: Dict[str, Any]) -> Dict[str, Any]:
-        """Calls Mistral chat completion to generate structured workout and diet plan."""
+    async def generate_plan(self, profile: Dict[str, Any], attempt: int = 1) -> Dict[str, Any]:
+        """Generates a plan with the provider selected for this bounded worker attempt."""
         prompt = self.build_plan_prompt(profile)
 
-        # If no API key is provided, or in test environment, return synthetic CSCS plan
-        if not self.client or settings.ENVIRONMENT == "test":
+        if settings.ENVIRONMENT == "test":
             logger.info("[MistralService] Using CSCS synthetic plan generator.")
             return self._generate_synthetic_plan(profile)
+
+        providers = []
+        if settings.GEMINI_API_KEY:
+            providers.append("gemini")
+        if self.api_key:
+            providers.append("mistral")
+        if not providers:
+            raise RuntimeError("No plan generation API key is configured")
+
+        provider = providers[(attempt - 1) % len(providers)]
+        logger.info(f"[PlanWorker] Attempt {attempt} using {provider}")
+        if provider == "gemini":
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
+                    headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                )
+                response.raise_for_status()
+                parts = response.json()["candidates"][0]["content"]["parts"]
+                content = "".join(part.get("text", "") for part in parts)
+                return self._parse_json_response(content)
+
+        if not self.client:
+            raise RuntimeError("Mistral plan generation API key is not configured")
 
         async def _call_mistral():
             try:
@@ -167,9 +192,6 @@ OUTPUT FORMAT (JSON Object ONLY, with NO extra markdown or formatting):
             except Exception as err:
                 err_str = str(err).lower()
                 if "429" in err_str or "quota" in err_str or "rate limit" in err_str:
-                    if not settings.is_production:
-                        logger.warning("[MistralService] Upstream 429 quota reached. Falling back to synthetic plan.")
-                        return self._generate_synthetic_plan(profile)
                     raise QuotaExceededError("Mistral API rate limit exceeded")
                 raise err
 
