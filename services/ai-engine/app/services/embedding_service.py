@@ -15,7 +15,7 @@ import math
 import re
 import struct
 from typing import Dict, List, Optional
-import httpx
+import http
 
 from app.config import settings
 from app.core.logger import logger
@@ -96,11 +96,11 @@ class EmbeddingService:
         self._cache_size = cache_size
         self._cache: OrderedDict[str, List[float]] = OrderedDict()
         self._fastembed_model: Optional[object] = None
-        self._http_client: Optional[httpx.Client] = None
+        self._http_client: Optional[http.Client] = None
 
-    def _get_http_client(self) -> httpx.Client:
+    def _get_http_client(self) -> http.Client:
         if self._http_client is None or getattr(self._http_client, "is_closed", False) is True:
-            self._http_client = httpx.Client(timeout=10.0)
+            self._http_client = http.Client(timeout=10.0)
         return self._http_client
 
     def _get_fastembed_model(self):
