@@ -3,18 +3,18 @@ import http from 'node:http'
 import https from 'node:https'
 import fs from 'node:fs'
 import path from 'node:path'
+import { MongoClient } from 'mongodb'
 
 /**
- * Live Microservices Integration & Security Regression Suite
+ * Full-Stack Docker Integration & Security Regression Suite
  *
- * Routes every request through the Nginx edge proxy:
- *   Test Client -> Nginx (443 HTTPS or 80 HTTP dev) -> Go API Gateway -> Downstream Services:
- *     - Auth & Core Service (/v1/auth/*, /v1/users/*, /v1/milestones, /.well-known/jwks.json)
- *     - AI Engine Service   (/v1/plan/*, /v1/quote, /v1/image/*, /v1/chat)
- *     - Speech Service      (/v1/voice/*, /speech/v1/voice/*)
+ * Routes requests through Nginx (443/80) -> Go API Gateway (8080) -> Microservices:
+ *   - Auth & Core Service (/v1/auth/*, /v1/users/*, /v1/milestones, /.well-known/jwks.json)
+ *   - AI Engine + Worker  (/v1/plan/*, /v1/documents, /v1/chat, /v1/quote, /v1/image/*)
+ *   - Speech Service      (/v1/voice/*, /speech/v1/voice/*)
  *
- * Override target proxy via NGINX_PROXY_URL (e.g. https://localhost or http://localhost).
- * Note: API Gateway enforces Tier-3 auth (10 req/min) and Tier-2 AI (10 req/min) limits.
+ * Also verifies persisted MongoDB documents when E2E_MONGODB_URI or MONGODB_URI is provided.
+ * Override target proxy via NGINX_PROXY_URL or GATEWAY_URL.
  */
 
 const SSL_CERT_PATH = path.resolve(__dirname, '../../../nginx/ssl/fullchain.pem')
@@ -31,6 +31,7 @@ interface HttpResponse {
 }
 
 let nginxBaseUrl = ''
+const gatewayDirectUrl = (process.env.GATEWAY_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '')
 
 function sendRequest(
   baseUrl: string,
@@ -127,6 +128,12 @@ function extractCookiePair(headers: http.IncomingHttpHeaders, cookieName: string
   return null
 }
 
+function decodeJwtHeader(token: string): Record<string, unknown> {
+  const [headerB64] = token.split('.')
+  if (!headerB64) throw new Error('Invalid JWT structure')
+  return JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as Record<string, unknown>
+}
+
 async function resolveNginxBaseUrl(): Promise<string> {
   const explicit = process.env.NGINX_PROXY_URL?.trim()
   if (explicit) {
@@ -160,11 +167,10 @@ async function resolveNginxBaseUrl(): Promise<string> {
   }
 
   throw new Error(
-    `Nginx proxy is unreachable (${errors.join('; ')}). Start the Docker stack (e.g. start-local.ps1 or docker compose up -d) or set NGINX_PROXY_URL.`
+    `Nginx proxy is unreachable (${errors.join('; ')}). Start the Docker stack or set NGINX_PROXY_URL.`
   )
 }
 
-// Shared live user sessions created once in beforeAll to stay within Tier-3 auth rate limits (10 req/min)
 const runId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 const primaryEmail = `zenfit_primary_${runId}@example.com`
 const primaryPassword = 'TestPassword123!'
@@ -173,6 +179,7 @@ const secondaryPassword = 'TestPassword456!'
 
 let primaryUserId = ''
 let primaryCookie = ''
+let primaryJwtToken = ''
 let secondaryUserId = ''
 let secondaryCookie = ''
 
@@ -196,7 +203,8 @@ beforeAll(async () => {
   }
   primaryUserId = reg1.json<{ userId: string }>().userId
   primaryCookie = extractCookiePair(reg1.headers, 'zenfit_auth_token') ?? ''
-  if (!primaryUserId || !primaryCookie) {
+  primaryJwtToken = primaryCookie.split('=')[1] ?? ''
+  if (!primaryUserId || !primaryCookie || !primaryJwtToken) {
     throw new Error('Primary user registration did not return userId and zenfit_auth_token cookie')
   }
 
@@ -264,6 +272,12 @@ describe('Nginx Edge Proxy -> API Gateway -> Auth Service Discovery', () => {
 // 2. Auth Service (/v1/auth/*) via Nginx -> API Gateway
 // ─────────────────────────────────────────────────────────────────────────────
 describe('Auth Service (/v1/auth/*) — Live Flow via Nginx', () => {
+  it('issued access token uses RS256 and matches JWKS discovery', () => {
+    const header = decodeJwtHeader(primaryJwtToken)
+    expect(header.alg).toBe('RS256')
+    expect(header.kid).toBeTruthy()
+  })
+
   it('POST /v1/auth/register returns 409 Conflict when email already exists', async () => {
     const res = await nginxRequest('/v1/auth/register', {
       method: 'POST',
@@ -311,7 +325,7 @@ describe('Auth Service (/v1/auth/*) — Live Flow via Nginx', () => {
     expect(res.json<{ code: string }>().code).toBe('VALIDATION_ERROR')
   })
 
-  it('POST /v1/auth/login sets httpOnly cookie and omits token from JSON body (CRITICAL-01)', async () => {
+  it('POST /v1/auth/login sets httpOnly RS256 cookie and omits token from JSON body', async () => {
     const res = await nginxRequest('/v1/auth/login', {
       method: 'POST',
       body: { email: primaryEmail, password: primaryPassword },
@@ -361,7 +375,7 @@ describe('Users & Milestones (/v1/users/*, /v1/milestones) — Live Flow & Secur
     expect(res.json<{ error: string }>().error).toMatch(/invalid user id/i)
   })
 
-  it('GET /v1/users/:id returns 401 for unauthenticated requests (CRITICAL-03)', async () => {
+  it('GET /v1/users/:id returns 401 for unauthenticated requests', async () => {
     const res = await nginxRequest(`/v1/users/${primaryUserId}`)
     expect(res.status).toBe(401)
   })
@@ -373,7 +387,7 @@ describe('Users & Milestones (/v1/users/*, /v1/milestones) — Live Flow & Secur
     expect(res.status).toBe(401)
   })
 
-  it('GET /v1/users/:id returns 403 when accessing another user profile (CRITICAL-03)', async () => {
+  it('GET /v1/users/:id returns 403 when accessing another user profile', async () => {
     const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
       headers: { Cookie: secondaryCookie },
     })
@@ -412,7 +426,7 @@ describe('Users & Milestones (/v1/users/*, /v1/milestones) — Live Flow & Secur
     expect(res.status).toBe(400)
   })
 
-  it('PUT /v1/users/:id returns 401 when unauthenticated (CRITICAL-04 regression)', async () => {
+  it('PUT /v1/users/:id returns 401 when unauthenticated', async () => {
     const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
       method: 'PUT',
       body: { formData: { fitnessGoal: 'Muscle Gain' } },
@@ -420,7 +434,7 @@ describe('Users & Milestones (/v1/users/*, /v1/milestones) — Live Flow & Secur
     expect(res.status).toBe(401)
   })
 
-  it('PUT /v1/users/:id returns 400 when unknown/disallowed field is sent (HIGH-05 strict schema)', async () => {
+  it('PUT /v1/users/:id returns 400 when unknown/disallowed field is sent', async () => {
     const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
       method: 'PUT',
       headers: { Cookie: primaryCookie },
@@ -451,17 +465,17 @@ describe('Users & Milestones (/v1/users/*, /v1/milestones) — Live Flow & Secur
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 4. AI Engine (/v1/plan/*, /v1/quote, /v1/image/*, /v1/chat) via Nginx -> Gateway -> AI Engine
-//    (Kept to 9 total requests to respect Gateway Tier-2 AI rate limit of 10 req/min)
+// 4. End-to-End Async Plan + RabbitMQ + Worker + MongoDB + Real ChromaDB RAG
 // ─────────────────────────────────────────────────────────────────────────────
-describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
+describe('AI Engine & Worker (/v1/*) — End-to-End Docker Integration', () => {
   const idempotencyKey = `idemp_${runId}`
+  let generatedJobId = ''
 
-  it('POST /v1/plan/generate enqueues async plan job (202 Accepted) via RabbitMQ', async () => {
-    const res = await nginxRequest('/v1/plan/generate', {
+  it('POST /v1/plan/generate via Go Gateway -> RabbitMQ -> Worker -> COMPLETED -> MongoDB', async () => {
+    const enqueueRes = await sendRequest(gatewayDirectUrl, '/v1/plan/generate', {
       method: 'POST',
       headers: {
-        Cookie: primaryCookie,
+        Authorization: `Bearer ${primaryJwtToken}`,
         'Idempotency-Key': idempotencyKey,
       },
       body: {
@@ -472,15 +486,68 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
         fitnessGoal: 'Muscle Gain',
         experienceLevel: 'Intermediate',
         workoutLocation: 'Gym',
-        userId: primaryUserId,
       },
     })
-    expect(res.status).toBe(202)
-    expect(res.headers['x-ratelimit-limit-ai']).toBeTruthy()
-    const data = res.json<{ job_id: string; status: string }>()
-    expect(data.job_id).toMatch(/^job_/)
-    expect(data.status).toBe('queued')
-  }, 20_000)
+    expect(enqueueRes.status).toBe(202)
+    expect(enqueueRes.headers['x-ratelimit-limit-ai']).toBeTruthy()
+    const accepted = enqueueRes.json<{ job_id: string; status: string }>()
+    expect(accepted.job_id).toMatch(/^job_/)
+    expect(accepted.status).toBe('queued')
+    generatedJobId = accepted.job_id
+
+    // Poll GET /v1/plan/jobs/{job_id} until PlanWorker marks COMPLETED
+    let jobStatus: { job_id: string; status: string; plan?: Record<string, unknown> } | null = null
+    const deadline = Date.now() + 40_000
+    while (Date.now() < deadline) {
+      const pollRes = await sendRequest(gatewayDirectUrl, `/v1/plan/jobs/${generatedJobId}`, {
+        headers: { Authorization: `Bearer ${primaryJwtToken}` },
+      })
+      expect(pollRes.status).toBe(200)
+      const body = pollRes.json<{ job_id: string; status: string; plan?: Record<string, unknown> }>()
+      if (body.status === 'COMPLETED') {
+        jobStatus = body
+        break
+      }
+      if (body.status === 'FAILED') {
+        throw new Error(`Plan job ${generatedJobId} failed unexpectedly: ${pollRes.text}`)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+
+    expect(jobStatus).not.toBeNull()
+    expect(jobStatus?.status).toBe('COMPLETED')
+    expect(jobStatus?.plan).toBeTruthy()
+
+    // Verify persisted plan through Auth Service API
+    const persistedPlanRes = await nginxRequest(`/v1/users/${primaryUserId}/plan`, {
+      headers: { Cookie: primaryCookie },
+    })
+    expect(persistedPlanRes.status).toBe(200)
+    const persisted = persistedPlanRes.json<{ plan?: { workout_plan?: unknown[] } }>()
+    expect(Array.isArray(persisted.plan?.workout_plan)).toBe(true)
+    expect((persisted.plan?.workout_plan ?? []).length).toBeGreaterThan(0)
+
+    // Verify persisted MongoDB collections directly when URI is supplied
+    const mongoUri = process.env.E2E_MONGODB_URI || process.env.MONGODB_URI
+    if (mongoUri) {
+      const dbName = process.env.MONGODB_DB_NAME || 'zenfit'
+      const client = new MongoClient(mongoUri)
+      await client.connect()
+      try {
+        const db = client.db(dbName)
+        const planDoc = await db.collection('user_plans').findOne({ userId: primaryUserId })
+        expect(planDoc).not.toBeNull()
+        expect(planDoc?.job_id).toBe(generatedJobId)
+        expect(planDoc?.status).toBe('COMPLETED')
+
+        const lifecycleDoc = await db.collection('job_lifecycle').findOne({ job_id: generatedJobId })
+        expect(lifecycleDoc).not.toBeNull()
+        expect(lifecycleDoc?.status).toBe('COMPLETED')
+      } finally {
+        await client.close()
+      }
+    }
+  }, 50_000)
 
   it('POST /v1/plan/generate returns 409 Conflict for duplicate Idempotency-Key', async () => {
     const res = await nginxRequest('/v1/plan/generate', {
@@ -497,7 +564,6 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
         fitnessGoal: 'Muscle Gain',
         experienceLevel: 'Intermediate',
         workoutLocation: 'Gym',
-        userId: primaryUserId,
       },
     })
     expect(res.status).toBe(409)
@@ -513,6 +579,54 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
     expect(res.status).toBe(400)
   })
 
+  it('POST /v1/documents + POST /v1/chat verifies real ChromaDB ingestion and retrieval', async () => {
+    const marker = `E2E_MARKER_${runId}`
+    const docText =
+      `Bulgarian split squat eccentric tempo ${marker}: lower for 4 seconds with rear foot elevated ` +
+      `and keep torso slightly hinged to load the front quadriceps and glutes.`
+
+    const ingestRes = await sendRequest(gatewayDirectUrl, '/v1/documents', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${primaryJwtToken}` },
+      body: {
+        documents: [
+          {
+            content: docText,
+            metadata: { source: `e2e_user_protocol_${runId}`, category: 'biomechanics' },
+          },
+        ],
+      },
+    })
+    expect(ingestRes.status).toBe(200)
+    const ingestBody = ingestRes.json<{ status: string; ingested_chunks: number; collection: string }>()
+    expect(ingestBody.status).toBe('success')
+    expect(ingestBody.ingested_chunks).toBe(1)
+    expect(ingestBody.collection).toBe(`fitness_user_${primaryUserId}`)
+
+    const chatRes = await sendRequest(gatewayDirectUrl, '/v1/chat', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${primaryJwtToken}` },
+      body: {
+        message: `Explain the Bulgarian split squat eccentric tempo ${marker} workout protocol`,
+      },
+      timeoutMs: 90_000,
+    })
+    expect(chatRes.status).toBe(200)
+    const chatData = chatRes.json<{
+      response: string
+      classification?: string
+      sources?: Array<{ content?: string; source?: string }>
+    }>()
+    expect(typeof chatData.response).toBe('string')
+    expect(chatData.response.length).toBeGreaterThan(0)
+    expect(chatData.classification).toBe('fitness')
+    expect(Array.isArray(chatData.sources)).toBe(true)
+    expect((chatData.sources ?? []).length).toBeGreaterThan(0)
+
+    const retrievedJoined = JSON.stringify(chatData.sources)
+    expect(retrievedJoined).toContain(marker)
+  }, 100_000)
+
   it('GET /v1/quote returns a motivational quote string', async () => {
     const res = await nginxRequest('/v1/quote')
     expect(res.status).toBe(200)
@@ -521,9 +635,16 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
     expect(data.quote.length).toBeGreaterThan(0)
   }, 20_000)
 
-  it('POST /v1/image/generate returns imageData and provider for exercise request', async () => {
+  it('POST /v1/image/generate requires authentication and succeeds when authenticated', async () => {
+    const unauth = await nginxRequest('/v1/image/generate', {
+      method: 'POST',
+      body: { name: 'Barbell Squat', type: 'exercise' },
+    })
+    expect(unauth.status).toBe(401)
+
     const res = await nginxRequest('/v1/image/generate', {
       method: 'POST',
+      headers: { Cookie: primaryCookie },
       body: { name: 'Barbell Squat', type: 'exercise' },
     })
     expect(res.status).toBe(200)
@@ -536,6 +657,7 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
   it('POST /v1/image/generate returns 400 for invalid `type` enum value', async () => {
     const res = await nginxRequest('/v1/image/generate', {
       method: 'POST',
+      headers: { Cookie: primaryCookie },
       body: { name: 'Squat', type: 'video' },
     })
     expect(res.status).toBe(400)
@@ -545,7 +667,7 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
     const res = await nginxRequest('/v1/chat', {
       method: 'POST',
       headers: { Cookie: primaryCookie },
-      body: { message: 'hi', userId: primaryUserId },
+      body: { message: 'hi' },
     })
     expect(res.status).toBe(200)
     const data = res.json<{ response: string; classification?: string; retrieval_route?: string }>()
@@ -555,25 +677,11 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
     expect(data.retrieval_route).toBe('general_direct')
   }, 25_000)
 
-  it('POST /v1/chat routes fitness query through Self-RAG and returns sources', async () => {
-    const res = await nginxRequest('/v1/chat', {
-      method: 'POST',
-      headers: { Cookie: primaryCookie },
-      body: { message: 'how do I improve my squat?', userId: primaryUserId },
-    })
-    expect(res.status).toBe(200)
-    const data = res.json<{ response: string; classification?: string; sources?: unknown[] }>()
-    expect(typeof data.response).toBe('string')
-    expect(data.response.length).toBeGreaterThan(0)
-    expect(data.classification).toBe('fitness')
-    expect(Array.isArray(data.sources)).toBe(true)
-  }, 30_000)
-
   it('POST /v1/chat returns 400 when message is empty string', async () => {
     const res = await nginxRequest('/v1/chat', {
       method: 'POST',
       headers: { Cookie: primaryCookie },
-      body: { message: '', userId: primaryUserId },
+      body: { message: '' },
     })
     expect(res.status).toBe(400)
   })
@@ -583,10 +691,19 @@ describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
 // 5. Speech Service (/v1/voice/* & /speech/*) via Nginx -> Gateway -> Speech Service
 // ─────────────────────────────────────────────────────────────────────────────
 describe('Speech Service (/v1/voice/generate) — Live Flow via Nginx', () => {
+  it('POST /v1/voice/generate requires authentication', async () => {
+    const unauth = await nginxRequest('/v1/voice/generate', {
+      method: 'POST',
+      body: { text: 'Hello' },
+    })
+    expect(unauth.status).toBe(401)
+  })
+
   it('POST /v1/voice/generate returns JSON base64 WAV when Accept: application/json is sent', async () => {
     const res = await nginxRequest('/v1/voice/generate', {
       method: 'POST',
       headers: {
+        Cookie: primaryCookie,
         Accept: 'application/json',
         'X-Benchmark-Mock': 'true',
       },
@@ -604,6 +721,7 @@ describe('Speech Service (/v1/voice/generate) — Live Flow via Nginx', () => {
     const res = await nginxRequest('/speech/v1/voice/generate', {
       method: 'POST',
       headers: {
+        Cookie: primaryCookie,
         'X-Benchmark-Mock': 'true',
       },
       body: { text: 'Focus on controlled eccentric reps.' },
@@ -616,6 +734,7 @@ describe('Speech Service (/v1/voice/generate) — Live Flow via Nginx', () => {
   it('POST /v1/voice/generate returns 400 when text is empty', async () => {
     const res = await nginxRequest('/v1/voice/generate', {
       method: 'POST',
+      headers: { Cookie: primaryCookie },
       body: { text: '' },
     })
     expect(res.status).toBe(400)

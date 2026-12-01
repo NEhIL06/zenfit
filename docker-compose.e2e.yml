@@ -1,0 +1,75 @@
+# Self-contained Docker Compose override for full-stack E2E integration testing.
+# Spins up an isolated MongoDB container alongside Redis, RabbitMQ, ChromaDB,
+# Auth, AI Engine, Plan Worker, Speech, Go API Gateway, and Nginx.
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: zenfit_mongo_e2e
+    ports:
+      - "127.0.0.1:${E2E_MONGO_PORT:-27018}:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - zenfit_net
+
+  api-gateway:
+    environment:
+      - ENVIRONMENT=production
+      - JWKS_URL=http://auth-service:3001/.well-known/jwks.json
+      - JWT_SECRET=${E2E_JWT_SECRET:-zenfit_e2e_jwt_secret_key_at_least_32_characters_long}
+      - INTERNAL_SHARED_SECRET=${E2E_INTERNAL_SECRET:-zenfit_e2e_internal_secret_key_32chars}
+      - RATE_LIMIT_AI=60
+      - RATE_LIMIT_AUTH=60
+
+  auth-service:
+    environment:
+      - NODE_ENV=production
+      - MONGODB_URI=mongodb://mongo:27017/zenfit
+      - MONGODB_DB_NAME=zenfit
+      - JWT_SECRET=${E2E_JWT_SECRET:-zenfit_e2e_jwt_secret_key_at_least_32_characters_long}
+      - INTERNAL_SHARED_SECRET=${E2E_INTERNAL_SECRET:-zenfit_e2e_internal_secret_key_32chars}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  ai-engine:
+    environment:
+      - ENVIRONMENT=${E2E_AI_ENV:-development}
+      - MONGODB_URI=mongodb://mongo:27017/zenfit
+      - MONGODB_DB_NAME=zenfit
+      - INTERNAL_SHARED_SECRET=${E2E_INTERNAL_SECRET:-zenfit_e2e_internal_secret_key_32chars}
+      - EMBEDDING_PROVIDER=${E2E_EMBEDDING_PROVIDER:-auto}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      chroma:
+        condition: service_healthy
+
+  ai-worker:
+    environment:
+      - ENVIRONMENT=${E2E_AI_ENV:-development}
+      - MONGODB_URI=mongodb://mongo:27017/zenfit
+      - MONGODB_DB_NAME=zenfit
+      - INTERNAL_SHARED_SECRET=${E2E_INTERNAL_SECRET:-zenfit_e2e_internal_secret_key_32chars}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  speech-service:
+    environment:
+      - ENVIRONMENT=development

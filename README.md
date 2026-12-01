@@ -152,20 +152,9 @@ Gateway path classification and legacy URL translation are defined in `services/
 - Provider fallback chains for selected AI/media operations.
 - Separate liveness and readiness health probes.
 
-## Recorded benchmark snapshot
+## Benchmark harnesses
 
-These historical measurements come from individual service benchmarks. Plan admission measures time to HTTP 202. Provider latency and end-to-end job completion require separate measurements. See the harnesses and recorded test environments in the [architecture notes](docs/ARCHITECTURE.md).
-
-| Component / scenario | Recorded load and result |
-| --- | --- |
-| Go API gateway liveness | 50 workers: 3,819.2 req/s, P50 7.54 ms, 99.7% success |
-| Gateway JWT verification and boundary sanitation | 50 workers: 1,806.8 req/s, P50 23.02 ms, 99.6% success |
-| Go speech binary-stream endpoint | 100 workers: 2,918.9 req/s, P50 28.4 ms, 100% success |
-| Speech WAV micro-benchmark | 120,962 ops/s; 8,267 ns/op with `sync.Pool` |
-| AI Engine plan admission | 50 workers / 1,000 requests: 243.5 req/s, P50 38.08 ms, 100% success |
-| AI Engine quote endpoint | 50 workers / 1,000 requests: 256.2 req/s, P50 30.26 ms, 100% success |
-| Auth service user lookup | 50 workers / 2,000 requests: 2,201.8 req/s, P50 21.49 ms, 100% success |
-| Auth service JWKS discovery | 50 workers / 2,000 requests: 4,006.8 req/s, P50 11.93 ms, 100% success |
+The repository includes local load-testing scripts for individual services (`services/api-gateway/cmd/bench/main.go`, `services/speech-service/cmd/bench/main.go`, `services/ai-engine/bench/bench.py`, and `services/auth-service/bench/bench.ts`). Historical localhost prototype measurements are archived as reference notes in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); run the harnesses locally against your own environment if you need current throughput or latency numbers.
 
 ## Run locally
 
@@ -237,12 +226,13 @@ Run the following from the indicated directories after installing dependencies.
 
 | Directory | Command | Coverage |
 | --- | --- | --- |
-| `apps/web` | `npm test` | Route contracts, schemas, and provider retry behavior |
+| `apps/web` | `npm test` | Offline schema and provider retry unit tests |
+| `apps/web` | `npm run test:integration` | Full-stack Docker integration suite (Nginx -> Gateway -> Auth/AI/Speech/Mongo/Chroma) |
 | `apps/web` | `npx playwright install chromium`, then `npm run test:e2e` | Browser and API checks. Local Playwright starts or reuses Next.js on port 3000. |
-| `services/ai-engine` | `python -m pip install -r requirements-dev.txt`, then `python -m pytest tests` | FastAPI routes, retrieval, idempotency, and worker retry/dead-letter behavior |
+| `services/ai-engine` | `python -m pip install -r requirements-dev.txt`, then `ruff check --select E9,F63,F7,F82 app tests && python -m pytest tests` | FastAPI routes, retrieval, idempotency, and worker retry/dead-letter behavior |
 | `services/auth-service` | `npm test` | Auth, users, and milestones |
-| `services/api-gateway` | `go test ./...` | Routing, JWT middleware, rate limits, and SSE |
-| `services/speech-service` | `go test ./...` | Audio handling, speech endpoints, and circuit breaker |
+| `services/api-gateway` | `go vet ./... && go test ./...` | Routing, JWT/JWKS middleware, rate limits, and SSE |
+| `services/speech-service` | `go vet ./... && go test ./...` | Audio handling, speech endpoints, and circuit breaker |
 
 GitHub Actions defines web lint, type checks, dependency audit, tests, and builds, plus backend test or build jobs on Ubuntu. [CI workflow](.github/workflows/ci-cd.yml)
 

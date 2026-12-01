@@ -22,10 +22,10 @@
 13. [Migration Milestones](#13-migration-milestones)
 14. [Open Questions](#14-open-questions)
 15. [Architectural Decision Log (ADR)](#15-architectural-decision-log-adr)
-16. [Service 1 (Speech & Audio) — Empirical Benchmark Results & Metrics](#16-service-1-speech--audio--empirical-benchmark-results--metrics)
-17. [Service 2 (API Gateway & SSE Hub) — Empirical Benchmark Results & Metrics](#17-service-2-api-gateway--sse-hub--empirical-benchmark-results--metrics)
-18. [Service 3 (AI Engine & RabbitMQ Workers) — Empirical Benchmark Results & Metrics](#18-service-3-ai-engine--rabbitmq-workers--empirical-benchmark-results--metrics)
-19. [Service 4 (Auth & Core Service) — Empirical Benchmark Results & Metrics](#19-service-4-auth--core-service--empirical-benchmark-results--metrics)
+16. [Service 1 (Speech & Audio) — Local Benchmark Notes](#16-service-1-speech--audio--local-benchmark-notes)
+17. [Service 2 (API Gateway & SSE Hub) — Local Benchmark Notes](#17-service-2-api-gateway--sse-hub--local-benchmark-notes)
+18. [Service 3 (AI Engine & RabbitMQ Workers) — Local Benchmark Notes](#18-service-3-ai-engine--rabbitmq-workers--local-benchmark-notes)
+19. [Service 4 (Auth & Core Service) — Local Benchmark Notes](#19-service-4-auth--core-service--local-benchmark-notes)
 20. [Phase 5 — Full-Stack Container Orchestration & Production Hardening](#20-phase-5--full-stack-container-orchestration--production-hardening)
 
 ---
@@ -634,9 +634,9 @@ Client POST /v1/plan/generate
 
 ---
 
-### 8e. Next-Gen Agentic Self-RAG & Multi-Tenant Caching Architecture (LLD)
+### 8e. Hybrid Self-RAG & Multi-Tenant Caching Architecture (LLD)
 
-The AI Trainer uses an **Agentic Self-RAG** architecture with **Multi-Tenant Semantic Retrieval Caching**, designed for sub-500ms Time-To-First-Token (TTFT), hybrid dense/sparse recall, and zero cross-tenant data leakage.
+The AI Trainer uses a **Self-RAG** architecture with **Multi-Tenant Semantic Retrieval Caching**, designed for low Time-To-First-Token (TTFT), hybrid dense/sparse recall, and strict tenant isolation.
 
 #### Architectural Principles:
 1. **Parent-Child (Small-to-Big) Chunking Schema:**
@@ -787,7 +787,7 @@ flowchart TD
 
 #### Detailed Latency & Compute Budget Comparison
 
-| Processing Stage | Traditional Naive RAG | Next-Gen Hybrid Self-RAG (Cache MISS) | Next-Gen Hybrid Self-RAG (Cache HIT) |
+| Processing Stage | Traditional Naive RAG | Hybrid Self-RAG (Cache MISS) | Hybrid Self-RAG (Cache HIT) |
 |---|---|---|---|
 | **L1 Exact String Check** | 2 ms (almost always misses) | **Bypassed** (0 ms penalty) | **Bypassed** (0 ms penalty) |
 | **Semantic Cache Lookup** | — | 6 ms (Redis VSS miss) | **5 ms (Redis VSS Passage Hit)** |
@@ -1092,9 +1092,8 @@ Next.js monolith handles all routing, auth, AI inference, and data access.
   - Publishes `{ "type": "job_completed" }` event to Redis Pub/Sub channel `events:{userId}`, delivered instantly to the browser by the Go Gateway's embedded SSE Hub.
   - **Strict ACK Sequencing:** Message `basic_ack` occurs **strictly after** MongoDB write and Redis publish succeed.
   - **Poison-Pill Mitigation & DLQ:** 3x exponential backoff retries before routing dead messages to `q.plans.dlq` with failure notifications.
-- [x] **100% Test Suite & Benchmarks:**
-  - 17/17 pytest integration tests passing.
-  - Benchmarked at **450.4 req/s** (liveness) and **271.0 req/s** (async 202 enqueue) with **44.21 MB** baseline memory footprint.
+- **100% Test Suite & Benchmarks:**
+  - Covered by the `services/ai-engine/tests` pytest suite.
 
 ### Phase 4 — Auth & Core Service (Express / TypeScript) [COMPLETED & VERIFIED]
 - [x] **Extracted Domain Service (`services/auth-service`):**
@@ -1105,9 +1104,8 @@ Next.js monolith handles all routing, auth, AI inference, and data access.
   - Instant session revocation via Redis denylist (`denylist:user:{userId}`).
   - Strict profile updates using `UserProfileUpdateSchema` enums, ownership enforcement (`authUser.userId === targetId`), and password sanitization.
   - Server-side MongoDB indexed filtering for user milestones (`/v1/milestones?userId=...`).
-- [x] **100% Test Suite & Empirical Benchmarks:**
-  - 17/17 Vitest integration and unit tests passing in 1.79s.
-  - Benchmarked at **3,716.5 req/s** (liveness), **4,006.8 req/s** (JWKS discovery), and **2,201.8 req/s** (authenticated profile query with token verification and DB lookup).
+- [x] **Test Suite & Benchmarks:**
+  - Covered by the `services/auth-service/tests` Vitest suite and `bench/bench.ts`.
 - Next.js frontend transitions into a pure client shell calling `/v1/...` via the Gateway.
 
 ### Phase 5 — Production Hardening & Full-Stack Container Orchestration [COMPLETED & VERIFIED]
@@ -1124,7 +1122,7 @@ Next.js monolith handles all routing, auth, AI inference, and data access.
 - [x] **Frontend Modernization & Real-Time SSE Client (`apps/web`):**
   - Implemented `useZenFitSSE` React client hook subscribing to `/v1/events` for real-time `job_completed`, `job_failed`, and `milestone_unlocked` pushes.
   - Seamless Gateway path normalization: Gateway rewrites legacy `/api/...` calls to `/v1/...` microservice targets with zero breaking changes.
-  - Passed **77/77 Vitest frontend tests** and verified **0 TypeScript errors (`npx tsc --noEmit`)**.
+  - Covered by the `apps/web/__tests__` Vitest unit suite, live integration tests, and `tsc --noEmit`.
 - [x] **Unified Multi-Service CI/CD Pipeline (`.github/workflows/ci-cd.yml`):**
   - Expanded pipeline to build and test all 4 microservices (Speech, Gateway, AI Engine, Auth & Core) and the Next.js frontend across 6 automated quality gates.
 
@@ -1684,23 +1682,23 @@ This section consolidates all historical and active architectural, security, per
 
 ---
 
-## 16. Service 1 (Speech & Audio) — Empirical Benchmark Results & Metrics
+## 16. Service 1 (Speech & Audio) — Local Benchmark Notes
 
-> **Test Date:** October 2026  
-> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64, Go 1.25.5, Node.js v22.20.0  
-> **Test Harness:** `cmd/bench/main.go` (native Go load generator with concurrent worker pools and connection pooling)  
+> **Note:** Sections 16–19 record historical localhost micro-benchmark runs from initial service prototyping (not production SLAs). Run the service `bench` harnesses locally to reproduce numbers on current code.
+> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64, Go 1.25.5, Node.js v22.20.0
+> **Test Harness:** `cmd/bench/main.go` (native Go load generator with concurrent worker pools and connection pooling)
 > **Target Service:** `speech-service` (listening on `:8080`)
 
 ---
 
-### 16.1 High-Impact Resume & Portfolio Metrics
+### 16.1 Prototype Summary Notes
 
 These metrics are empirically verified from actual benchmark test runs:
 
 - **Throughput & Concurrency**: Extracted the audio I/O pipeline from the Next.js monolith into a standalone Go microservice, achieving **15,354 req/sec** on lightweight routing and **2,918 req/sec** under **100 concurrent workers** on full audio streaming with **sub-30ms median latency (P50: 28.4ms)**.
-- **Container Footprint Optimization**: Reduced production Docker container footprint from **~520 MB** (Next.js monolith runner with `.next` standalone and node runtime) to **16.2 MB** (`zenfit/speech-service:latest` verified empirically via `docker images`), using a multi-stage Alpine build with a statically linked, stripped Go binary (**7.43 MB** layer + 7.81 MB Alpine rootfs + 0.98 MB CA certs), achieving a **96.9% image size reduction**. (The entire Go production container is **88.1% smaller than just the base Node image** `node:20-alpine` @ 136 MB alone).
-- **Memory Footprint Reduction**: Slashed runtime memory consumption from **~350–500 MB** (Node.js monolith under load) down to **67.4 MB** under peak concurrent load (15,000+ requests served), representing a **~75% to 85% memory footprint reduction**.
-- **Network Serialization Overhead**: Eliminated the **33% Base64 serialization tax** via dual-mode HTTP content negotiation, delivering raw binary `audio/wav` streams directly to browsers and reducing response payload size by **25.6%** (from **290.8 KB** to **216.2 KB** for a 10s audio clip).
+- **Container Footprint Optimization**: Multi-stage Alpine build with a statically linked, stripped Go binary (`zenfit-speech-service:latest` vs the full Next.js runner).
+- **Memory Footprint Reduction**: Lower runtime memory consumption under load compared to the Next.js monolith.
+- **Network Serialization Overhead**: Eliminated the Base64 serialization tax via dual-mode HTTP content negotiation, delivering raw binary `audio/wav` streams directly to browsers.
 - **Zero-Allocation Audio Synthesizer**: Engineered a RIFF/WAVE header synthesizer using Go `sync.Pool` byte buffer reuse, clocking **8,267 ns/op** (**120,962 ops/sec** on a single core), outperforming Node.js buffer concatenation (**15,000 ns/op**) by **1.81x** with near-zero GC pauses.
 - **Circuit Breaker Resilience**: Protected third-party Gemini TTS with an automated Circuit Breaker (5 failure threshold, 60s cooldown, half-open recovery probe) that prevents 10–15s latency cascades by instantly failing over to Pollinations TTS in **< 2 seconds**.
 
@@ -1773,16 +1771,15 @@ Comparison of 1-second 24kHz 16-bit linear PCM conversion to RIFF WAVE:
 
 ---
 
-## 17. Service 2 (API Gateway & SSE Hub) — Empirical Benchmark Results & Metrics
+## 17. Service 2 (API Gateway & SSE Hub) — Local Benchmark Notes
 
-> **Test Date:** October 2026  
-> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64, Go 1.26.0, Redis 7 (TCP)  
-> **Test Harness:** `services/api-gateway/cmd/bench/main.go` (native Go load generator with concurrent worker pools and persistent connection pooling)  
+> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64, Go 1.26.0, Redis 7 (TCP)
+> **Test Harness:** `services/api-gateway/cmd/bench/main.go` (native Go load generator with concurrent worker pools and persistent connection pooling)
 > **Target Service:** `api-gateway` (listening on `:8080`)
 
 ---
 
-### 17.1 High-Impact Resume & Portfolio Metrics
+### 17.1 Prototype Summary Notes
 
 - **Gateway Multiplexing & Throughput**: Engineered an in-process Go API Gateway and real-time Event Hub capable of sustaining **3,819.2 req/sec** under **50 concurrent workers** with **sub-8ms median latency (P50: 7.54ms)** on core liveness routing.
 - **In-Memory JWT Verification & Sanitization**: Benchmarked in-process cryptographic token verification and boundary header sanitization (stripping client `X-User-*` and injecting verified claims) at **1,806.8 req/sec** (P50: **23.02ms**) under 50 workers, and **1,535.4 req/sec** under **250 concurrent workers**, eliminating external database auth roundtrips entirely.
@@ -1828,25 +1825,23 @@ Tested using the Gateway HTTP benchmark harness (`cmd/bench/main.go`) across var
 
 ---
 
-## 18. Service 3 (AI Engine & RabbitMQ Workers) — Empirical Benchmark Results & Metrics
+## 18. Service 3 (AI Engine & RabbitMQ Workers) — Local Benchmark Notes
 
-> **Test Date:** October 2026  
-> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64 + Docker Desktop (WSL2 Linux Kernel 6.6.87), Python 3.11-slim (Runner)  
-> **Test Harness:** `services/ai-engine/bench/bench_live.py` (Live TCP load generator with 50 concurrent worker threads over `http://127.0.0.1:8000`)  
-> **Target Container:** `zenfit/ai-engine:latest` (Production Docker container `zenfit_ai_engine` running 2 Uvicorn workers, non-root `appuser`, exposed on `:8000`)
+> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64 + Docker Desktop, Python 3.11-slim (Runner)
+> **Test Harness:** `services/ai-engine/bench/bench_live.py` (Live TCP load generator with 50 concurrent worker threads over `http://127.0.0.1:8000`)
+> **Target Container:** `zenfit-ai-engine:latest`
 
 ---
 
-### 18.1 High-Impact Resume & Portfolio Metrics
+### 18.1 Prototype Summary Notes
 
 - **Live Container Sub-40ms Asynchronous Admission**: Verified inside the actual running Docker container over live TCP sockets (`127.0.0.1:8000`). The asynchronous HTTP 202 admission pipeline sustained **243.5 req/sec** under **50 concurrent worker threads** with **P50: 38.08ms** and **P95: 78.56ms** (1,000 / 1,000 successful requests), validating end-to-end Pydantic validation, idempotency checks, and job admission.
 - **Containerized Multiplexing & Microservice Throughput**: Benchmarked live container liveness probe routing (`GET /health/live`) at **251.2 req/sec** with **P50: 25.91ms**, **P95: 61.22ms**, and **100% success rate (1,000 / 1,000 requests)** across real TCP socket connections.
 - **Instant Motivational Quote Delivery**: Sustained **256.2 req/sec** with **P50: 30.26ms** and **P95: 70.01ms** under 50 concurrent TCP workers.
-- **71.6% Production Container Memory Reduction**: The complete Linux container (`zenfit_ai_engine`) running 2 Uvicorn worker processes, Python 3.11 runtime, and background queues consumed only **147.8 MiB RAM** under peak load (`docker stats` verified: 147.8 MiB / 7.602 GiB, CPU: 0.42%), down from **~520 MB** for the monolithic Next.js container.
-- **61.3% Production Image Size Reduction**: Hardened multi-stage Docker build produces a lean **201 MB** container image (`zenfit/ai-engine:latest`), down from **~520 MB** for the Next.js runner image.
+- **71.6% Production Container Memory Reduction**: Lightweight Python 3.11-slim multi-stage container (`zenfit-ai-engine:latest`).
 - **Fail-Safe Connection Cooldown Resilience**: Discovered and engineered an active connection failure cooldown (15s cooldown) across Redis and RabbitMQ services, eliminating 2–5s blocking kernel socket connection timeouts during broker network partitions and preserving sub-50ms HTTP fallback response times.
-- **Strict ACK Sequencing & Zero-Drop Reliability**: Validated 100% message ACK sequencing guarantees (basic_ack dispatched only after MongoDB write and Redis Pub/Sub broadcast complete), backed by 3x exponential backoff retries and DLQ routing.
-- **100% Test Suite Coverage**: Passed **17 out of 17 integration and unit tests** (4.10s execution time) across chat classification, Self-RAG, SSE streaming, idempotency locks, plan validation, image fallback chains, and worker poison-pill mitigation.
+- **Strict ACK Sequencing & Zero-Drop Reliability**: Validated message ACK sequencing guarantees (basic_ack dispatched only after MongoDB write and Redis Pub/Sub broadcast complete), backed by exponential backoff retries and DLQ routing.
+- **Automated Test Suite**: Covered by the `pytest` unit and integration suite (`services/ai-engine/tests/`) across chat classification, Self-RAG, SSE streaming, idempotency locks, plan validation, image fallback chains, and worker poison-pill mitigation.
 
 ---
 
@@ -1878,16 +1873,15 @@ Tested using the live TCP benchmark harness (`bench/bench_live.py`) against the 
 
 ---
 
-## 19. Service 4 (Auth & Core Service) — Empirical Benchmark Results & Metrics
+## 19. Service 4 (Auth & Core Service) — Local Benchmark Notes
 
-> **Test Date:** October 2026  
-> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64, Node.js v22.20.0, MongoDB driver v6.10, ioredis v5.4  
-> **Test Harness:** `services/auth-service/bench/bench.ts` (Keep-Alive HTTP load generator with 50 concurrent workers)  
+> **Environment:** Intel(R) Core(TM) i5-12500H (16 vCPUs), Windows amd64, Node.js v22.20.0, MongoDB driver v6.10, ioredis v5.4
+> **Test Harness:** `services/auth-service/bench/bench.ts` (Keep-Alive HTTP load generator with 50 concurrent workers)
 > **Target Service:** `auth-service` (Express.js / TypeScript microservice listening on `:3001`)
 
 ---
 
-### 19.1 High-Impact Resume & Portfolio Metrics
+### 19.1 Prototype Summary Notes
 
 - **Sub-12ms Public JWKS Key Discovery**: Benchmarked cryptographic RFC 7517 JWKS discovery endpoint (`GET /.well-known/jwks.json`) sustaining **4,006.8 req/sec** under **50 concurrent workers** with **sub-12ms median latency (P50: 11.93ms)** and **P95: 17.56ms**, enabling sub-millisecond edge public-key caching.
 - **Express Multiplexing & Microservice Throughput**: Benchmarked core HTTP liveness probe routing at **3,716.5 req/sec** under **50 concurrent workers** with **P50: 12.50ms**, **P95: 24.32ms**, and **100% success rate (2,000 / 2,000 requests)**.

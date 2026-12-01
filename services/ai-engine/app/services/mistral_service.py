@@ -161,52 +161,73 @@ OUTPUT FORMAT (JSON Object ONLY, with NO extra markdown or formatting):
         if self.api_key:
             providers.append("mistral")
         if not providers:
+            if not settings.is_production:
+                logger.warning("[PlanWorker] No plan generation API key configured; using synthetic plan fallback.")
+                return self._generate_synthetic_plan(profile)
             raise RuntimeError("No plan generation API key is configured")
 
         provider = providers[(attempt - 1) % len(providers)]
         logger.info(f"[PlanWorker] Attempt {attempt} using {provider}")
-        if provider == "gemini":
-            async def _call_gemini():
-                async with httpx.AsyncClient(timeout=30.0) as client:
-                    response = await client.post(
-                        f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
-                        headers={"x-goog-api-key": settings.GEMINI_API_KEY},
-                        json={"contents": [{"parts": [{"text": prompt}]}]},
-                    )
-                    if response.status_code in (429, 503):
-                        raise QuotaExceededError(
-                            f"Gemini API temporarily unavailable (HTTP {response.status_code})"
+
+        async def _run_provider(selected: str) -> Dict[str, Any]:
+            if selected == "gemini":
+                async def _call_gemini():
+                    async with httpx.AsyncClient(timeout=30.0) as client:
+                        response = await client.post(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
+                            headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                            json={"contents": [{"parts": [{"text": prompt}]}]},
                         )
-                    response.raise_for_status()
-                    parts = response.json()["candidates"][0]["content"]["parts"]
-                    content = "".join(part.get("text", "") for part in parts)
+                        if response.status_code in (429, 503):
+                            raise QuotaExceededError(
+                                f"Gemini API temporarily unavailable (HTTP {response.status_code})"
+                            )
+                        response.raise_for_status()
+                        parts = response.json()["candidates"][0]["content"]["parts"]
+                        content = "".join(part.get("text", "") for part in parts)
+                        return self._parse_json_response(content)
+
+                return await gemini_breaker.call(_call_gemini)
+
+            if not self.client:
+                raise RuntimeError("Mistral plan generation API key is not configured")
+
+            async def _call_mistral():
+                try:
+                    resp = self.client.chat.complete(
+                        model=self.model,
+                        messages=[{"role": "user", "content": prompt}],
+                        response_format={"type": "json_object"},
+                    )
+                    content = resp.choices[0].message.content or "{}"
                     return self._parse_json_response(content)
+                except Exception as err:
+                    err_str = str(err).lower()
+                    if any(tok in err_str for tok in ("429", "402", "quota", "rate limit", "billing")):
+                        raise QuotaExceededError("Mistral API quota or billing limit reached")
+                    raise err
 
-            return await gemini_breaker.call(_call_gemini)
+            return await mistral_breaker.call(_call_mistral)
 
-        if not self.client:
-            raise RuntimeError("Mistral plan generation API key is not configured")
-
-        async def _call_mistral():
-            try:
-                resp = self.client.chat.complete(
-                    model=self.model,
-                    messages=[{"role": "user", "content": prompt}],
-                    response_format={"type": "json_object"},
-                )
-                content = resp.choices[0].message.content or "{}"
-                return self._parse_json_response(content)
-            except Exception as err:
-                err_str = str(err).lower()
-                if "429" in err_str or "quota" in err_str or "rate limit" in err_str:
-                    raise QuotaExceededError("Mistral API rate limit exceeded")
-                raise err
-
-        return await mistral_breaker.call(_call_mistral)
+        try:
+            return await _run_provider(provider)
+        except Exception as err:
+            if not settings.is_production:
+                for alt in providers:
+                    if alt == provider:
+                        continue
+                    try:
+                        logger.warning(f"[PlanWorker] {provider} failed ({err}); trying alternate provider {alt}.")
+                        return await _run_provider(alt)
+                    except Exception as alt_err:
+                        logger.warning(f"[PlanWorker] Alternate provider {alt} failed ({alt_err}).")
+                logger.warning(f"[PlanWorker] All providers failed in non-production ({err}); using synthetic plan fallback.")
+                return self._generate_synthetic_plan(profile)
+            raise
 
     async def generate_chat_text(self, prompt: str, system_prompt: Optional[str] = None, max_tokens: int = 500) -> str:
-        """Generates general conversational text via Mistral."""
-        if not self.client or settings.ENVIRONMENT == "test":
+        """Generates general conversational text via Mistral with dev fallback."""
+        if settings.ENVIRONMENT == "test":
             return "Keep pushing your limits every single day! Consistency and discipline are your superpowers."
 
         sys_msg = system_prompt or "You are an expert AI fitness coach and nutritionist."
@@ -217,6 +238,8 @@ OUTPUT FORMAT (JSON Object ONLY, with NO extra markdown or formatting):
 
         async def _call_chat():
             try:
+                if not self.client:
+                    raise RuntimeError("Mistral client not configured")
                 resp = self.client.chat.complete(
                     model=self.model,
                     messages=messages,
@@ -225,14 +248,17 @@ OUTPUT FORMAT (JSON Object ONLY, with NO extra markdown or formatting):
                 return resp.choices[0].message.content or ""
             except Exception as err:
                 err_str = str(err).lower()
-                if "429" in err_str or "quota" in err_str or "rate limit" in err_str:
-                    if not settings.is_production:
-                        logger.warning("[MistralService] Upstream 429 quota reached for chat. Falling back to synthetic coach advice.")
-                        return "Prioritize progressive overload and maintain proper exercise technique. Dedication and consistency yield long-term results."
-                    raise QuotaExceededError("Mistral API rate limit exceeded")
+                if any(tok in err_str for tok in ("429", "402", "quota", "rate limit", "billing")):
+                    raise QuotaExceededError("Mistral API quota or billing limit reached")
                 raise err
 
-        return await mistral_breaker.call(_call_chat)
+        try:
+            return await mistral_breaker.call(_call_chat)
+        except Exception as err:
+            if not settings.is_production:
+                logger.warning(f"[MistralService] Chat generation fallback triggered in non-production ({err}).")
+                return "Prioritize progressive overload, clean technique, and consistent daily recovery."
+            raise
 
     async def stream_chat_tokens(
         self,

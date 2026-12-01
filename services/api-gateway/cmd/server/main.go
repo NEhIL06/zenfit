@@ -71,8 +71,8 @@ func main() {
 		}
 	}
 
-	// 2. Initialize JWT Validator (RS256 Public Key + HS256 Fallback)
-	jwtValidator, err := auth.NewValidator(cfg.JWTPublicKey, cfg.JWTPublicKeyPath, cfg.JWTSecret)
+	// 2. Initialize JWT Validator (RS256 Public Key / JWKS + HS256 Fallback)
+	jwtValidator, err := auth.NewValidatorWithJWKS(cfg.JWTPublicKey, cfg.JWTPublicKeyPath, cfg.JWKSURL, cfg.JWTSecret)
 	if err != nil {
 		log.Fatalf("Fatal: failed to initialize JWT validator: %v", err)
 	}
@@ -152,6 +152,7 @@ func main() {
 	// E. AI Inference Routes (Tier 2 Rate Limit: 10 req/min per user)
 	aiProtectedHandler := authMw.RequireAuth(rateLimiter.LimitTier2AI(proxyRouter))
 	mux.Handle("/v1/chat", aiProtectedHandler)
+	mux.Handle("/v1/plan/jobs/", authMw.RequireAuth(proxyRouter))
 	mux.Handle("/v1/plan/", aiProtectedHandler)
 	mux.Handle("/v1/image/", aiProtectedHandler)
 	mux.Handle("/v1/documents", aiProtectedHandler)

@@ -19,6 +19,7 @@ type Config struct {
 	// JWT Verification
 	JWTPublicKey     string
 	JWTPublicKeyPath string
+	JWKSURL          string
 	JWTSecret        string // Symmetric HS256 fallback during migration
 
 	// Redis Connectivity (Pub/Sub for SSE & Rate Limiting)
@@ -59,6 +60,7 @@ func Load() (*Config, error) {
 
 		JWTPublicKey:     getEnv("JWT_PUBLIC_KEY", ""),
 		JWTPublicKeyPath: getEnv("JWT_PUBLIC_KEY_PATH", ""),
+		JWKSURL:          getEnv("JWKS_URL", ""),
 		JWTSecret:        getEnv("JWT_SECRET", "default_zenfit_jwt_secret_dev_key_32chars_min"),
 
 		RedisURL:         getEnv("REDIS_URL", getEnv("UPSTASH_REDIS_TCP_URL", "redis://localhost:6379")),
@@ -90,7 +92,9 @@ func (c *Config) Validate() error {
 
 	var errs []string
 
-	hasRSA := strings.TrimSpace(c.JWTPublicKey) != "" || strings.TrimSpace(c.JWTPublicKeyPath) != ""
+	hasRSA := strings.TrimSpace(c.JWTPublicKey) != "" ||
+		strings.TrimSpace(c.JWTPublicKeyPath) != "" ||
+		strings.TrimSpace(c.JWKSURL) != ""
 	hasStrongJWT := len(c.JWTSecret) >= 32 &&
 		c.JWTSecret != defaultDevJWTSecret &&
 		c.JWTSecret != "your-super-secret-jwt-key-here-minimum-32-characters"

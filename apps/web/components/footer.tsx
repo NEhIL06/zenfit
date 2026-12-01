@@ -22,7 +22,7 @@ export default function Footer() {
               </span>
             </Link>
             <p className="text-xs text-slate-400 leading-relaxed max-w-xs">
-              Next-generation AI fitness coach powered by LangGraph Self-RAG pipelines, ChromaDB vector databases, and secure JWT authentication.
+              AI fitness coach powered by Self-RAG retrieval pipelines, ChromaDB vector search, and JWT authentication.
             </p>
           </div>
 
@@ -82,7 +82,7 @@ export default function Footer() {
           {/* Direct External & Contact Links */}
           <div>
             <h4 className="text-xs font-extrabold uppercase tracking-widest text-emerald-400 mb-4">
-              Staff Engineer Portfolio
+              Developer &amp; Links
             </h4>
             <div className="space-y-2.5">
               <a

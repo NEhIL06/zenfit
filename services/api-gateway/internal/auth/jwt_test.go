@@ -4,7 +4,12 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -103,5 +108,61 @@ func TestJWTValidator_RS256(t *testing.T) {
 	}
 	if verifiedClaims.Role != "trainer" {
 		t.Errorf("expected Role trainer, got %s", verifiedClaims.Role)
+	}
+}
+
+func TestJWTValidator_JWKS(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("failed to generate RSA key: %v", err)
+	}
+
+	const testKid = "zenfit-test-kid-1"
+	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		eBytes := big.NewInt(int64(privateKey.PublicKey.E)).Bytes()
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"keys": []map[string]string{
+				{
+					"kty": "RSA",
+					"kid": testKid,
+					"use": "sig",
+					"alg": "RS256",
+					"n":   base64.RawURLEncoding.EncodeToString(privateKey.PublicKey.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(eBytes),
+				},
+			},
+		})
+	}))
+	defer jwksServer.Close()
+
+	validator, err := NewValidatorWithJWKS("", "", jwksServer.URL, "")
+	if err != nil {
+		t.Fatalf("failed to create JWKS validator: %v", err)
+	}
+
+	now := time.Now()
+	claims := UserClaims{
+		UserID: "usr_jwks_123",
+		Role:   "user",
+		Email:  "jwks@zenfit.app",
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "usr_jwks_123",
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(15 * time.Minute)),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["kid"] = testKid
+	tokenStr, err := token.SignedString(privateKey)
+	if err != nil {
+		t.Fatalf("failed to sign RS256 token: %v", err)
+	}
+
+	verifiedClaims, err := validator.ValidateToken(tokenStr)
+	if err != nil {
+		t.Fatalf("expected JWKS validation to succeed, got: %v", err)
+	}
+	if verifiedClaims.UserID != "usr_jwks_123" {
+		t.Errorf("expected UserID usr_jwks_123, got %s", verifiedClaims.UserID)
 	}
 }

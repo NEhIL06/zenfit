@@ -65,7 +65,7 @@ class RedisVSSService:
                 "SCHEMA",
                 "scope", "TAG",
                 "doc_ids", "TEXT",
-                "vector", "VECTOR", "HNSW", "6",
+                "vector", "VECTOR", "HNSW", "10",
                 "TYPE", "FLOAT32",
                 "DIM", str(self.dim),
                 "DISTANCE_METRIC", "COSINE",

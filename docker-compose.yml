@@ -60,6 +60,7 @@ services:
       - AUTH_SERVICE_URL=http://auth-service:3001
       - AI_ENGINE_URL=http://ai-engine:8000
       - SPEECH_SERVICE_URL=http://speech-service:8081
+      - JWKS_URL=http://auth-service:3001/.well-known/jwks.json
       - JWT_SECRET=${JWT_SECRET}
       - INTERNAL_SHARED_SECRET=${INTERNAL_SHARED_SECRET}
       - RATE_LIMIT_ENABLED=true

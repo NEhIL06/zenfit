@@ -199,7 +199,7 @@ export default function Home() {
               Everything you need to <span className="text-teal-400">level up</span>
             </h2>
             <p className="text-slate-400 leading-relaxed">
-              A complete AI fitness operating system built on production-grade infrastructure — not a toy prototype.
+              Structured workout and meal planning paired with document-grounded coaching and workout milestones.
             </p>
             <Link href="/signup">
               <motion.button

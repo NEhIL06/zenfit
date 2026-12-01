@@ -44,7 +44,7 @@ Create an inspiring, concise quote (1-2 lines) that specifically addresses their
 
         quote_text = await mistral_service.generate_chat_text(
             prompt=prompt,
-            system_prompt="You are an empathetic, world-class athletic trainer.",
+            system_prompt="You are an empathetic, practical athletic trainer.",
             max_tokens=80,
         )
         quote_text = quote_text.strip().strip('"') or f"{name}, your journey toward {goal} starts with today's discipline."

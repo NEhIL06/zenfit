@@ -37,7 +37,7 @@ describe("Auth & Core Service — Authentication & JWKS", () => {
       .post("/v1/auth/register")
       .send({
         formData: {
-          fullName: "Staff Engineer Test",
+          fullName: "Auth Integration Test User",
           email: testEmail,
           password: testPassword,
           fitnessGoal: "Muscle Gain",

@@ -168,6 +168,10 @@ class EmbeddingService:
             return "test_projection"
 
         pref = (settings.EMBEDDING_PROVIDER or "auto").lower()
+        if pref == "test_projection":
+            if settings.is_production:
+                raise RuntimeError("test_projection embeddings are forbidden in production")
+            return "test_projection"
         if pref == "gemini":
             return "gemini"
         if pref == "fastembed":

@@ -16,7 +16,7 @@ High-performance Python / FastAPI microservice and background worker cluster res
   - Broadcasts `{ "type": "job_completed" }` event to Redis Pub/Sub channel `events:{userId}`, delivered in real time to the browser via the Go Gateway's embedded SSE Hub.
   - **Strict ACK Sequencing**: Message `basic_ack` occurs **strictly after** MongoDB write and Redis publish succeed, preventing silent job drops.
   - **Poison-Pill Mitigation & DLQ**: 3x exponential backoff retries before routing dead messages to `q.plans.dlq` with failure notifications.
-- **Next-Gen Agentic Self-RAG & Multi-Tenant Caching Pipeline**:
+- **Hybrid Self-RAG & Multi-Tenant Caching Pipeline**:
   - **Decoupled Semantic Retrieval Cache (Passage-ID Pointers):** Global Redis VSS (`@scope:{public}`, cosine similarity $\ge 0.92$) caches verified scientific document IDs, bypassing ChromaDB, BM25, and Cross-Encoder reranking ($150\text{ms}-250\text{ms}$ saved).
   - **Retirement of Conversational L1 Exact Hashing:** Exact-string caching is retired for chat turns (which suffer from $<2\%$ hit rates, temporal drift, and multi-turn blindness) and preserved exclusively for API idempotency locks and static UI chips.
   - **Zero-Leak Context Hydration:** Personal biometrics (weight, age, injuries, meal plan) are never stored in the shared cache, but dynamically hydrated from MongoDB during generation.
@@ -47,9 +47,9 @@ High-performance Python / FastAPI microservice and background worker cluster res
 
 ## 3. Architecture Diagrams
 
-### 3.1 Next-Gen Agentic Self-RAG & Multi-Tenant Caching Pipeline (LLD)
+### 3.1 Hybrid Self-RAG & Multi-Tenant Caching Pipeline (LLD)
 
-The AI Trainer uses an **Agentic Self-RAG** workflow with **Multi-Tenant Semantic Retrieval Caching**, designed for sub-500ms Time-To-First-Token (TTFT), hybrid dense/sparse recall, and zero cross-tenant biometric leakage:
+The AI Trainer uses a **Self-RAG** workflow with **Multi-Tenant Semantic Retrieval Caching**, designed for low Time-To-First-Token (TTFT), hybrid dense/sparse recall, and strict tenant isolation:
 
 ```mermaid
 flowchart TD
@@ -198,7 +198,7 @@ flowchart TD
 
 #### Detailed Latency & Compute Budget Comparison
 
-| Processing Stage | Traditional Naive RAG | Next-Gen Hybrid Self-RAG (Cache MISS) | Next-Gen Hybrid Self-RAG (Cache HIT) |
+| Processing Stage | Traditional Naive RAG | Hybrid Self-RAG (Cache MISS) | Hybrid Self-RAG (Cache HIT) |
 |---|---|---|---|
 | **L1 Exact String Check** | 2 ms (almost always misses) | **Bypassed** (0 ms penalty) | **Bypassed** (0 ms penalty) |
 | **Semantic Cache Lookup** | — | 6 ms (Redis VSS miss) | **5 ms (Redis VSS Passage Hit)** |

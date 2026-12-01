@@ -6,9 +6,9 @@ across:
 3. Cached Quote Retrieval (/v1/quote)
 4. Upfront Query Translation Router (<35ms budget)
 5. FlashRank ONNX CPU Cross-Encoder (<25ms budget)
-6. Next-Gen Self-RAG Chat: Semantic Cache HIT (Passage pointer hydration)
-7. Next-Gen Self-RAG Chat: Full Retrieval Pipeline (Cache MISS)
-8. Next-Gen Self-RAG Chat: Time-To-First-Token (TTFT) via SSE Stream
+6. Self-RAG Chat: Semantic Cache HIT (Passage pointer hydration)
+7. Self-RAG Chat: Full Retrieval Pipeline (Cache MISS)
+8. Self-RAG Chat: Time-To-First-Token (TTFT) via SSE Stream
 """
 
 import sys

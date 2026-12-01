@@ -157,7 +157,7 @@ class SelfRAGPipeline:
         images: Optional[List[str]] = None,
         user_plan_context: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Executes the full upgraded Next-Gen Self-RAG pipeline."""
+        """Executes the Self-RAG retrieval and generation pipeline."""
         category = await self.classify(message)
         logger.info(f"[SelfRAG] Message classified as: {category}")
 
@@ -176,7 +176,7 @@ class SelfRAGPipeline:
                 "cache_hit": False,
             }
 
-        # 2. Fitness Mode: Next-Gen Self-RAG Pipeline
+        # 2. Fitness Mode: Self-RAG Pipeline
         cache_hit = False
         retrieval_route = "direct"
         hydrated_passages: List[Dict[str, Any]] = []

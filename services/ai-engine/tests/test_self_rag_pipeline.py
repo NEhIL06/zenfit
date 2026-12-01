@@ -1,4 +1,4 @@
-"""Comprehensive Unit & Integration Tests for Next-Gen Agentic Self-RAG Pipeline.
+"""Unit & Integration Tests for the Self-RAG Pipeline.
 Verifies all 6 Upgradation Pillars:
 1. Redis VSS Semantic Retrieval Caching & Passage-ID pointer bypass.
 2. Phase 1 Upfront Query Translation Router (direct, rag_fusion, decomposition, step_back).
