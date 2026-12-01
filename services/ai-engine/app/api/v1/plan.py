@@ -3,9 +3,10 @@
 import uuid
 from typing import Optional
 from fastapi import APIRouter, Header, Depends, status, Response
+from app.config import settings
 from app.core.logger import logger
 from app.core.security import get_current_user_id, get_optional_user_id, get_request_id
-from app.core.errors import IdempotencyConflictError, NotFoundError
+from app.core.errors import ForbiddenError, IdempotencyConflictError, NotFoundError, UnauthorizedError
 from app.schemas.plan import (
     PlanGenerationRequest,
     JobAcceptedResponse,
@@ -33,7 +34,10 @@ async def generate_plan_async(
     req_id: str = Depends(get_request_id),
 ) -> JobAcceptedResponse:
     """Asynchronously dispatches plan generation to background workers."""
-    # Prefer verified gateway header identity; fall back to body userId only for direct local testing.
+    if settings.is_production and not user_id:
+        raise UnauthorizedError("Authentication required for plan generation")
+    if user_id and request.userId and user_id != request.userId:
+        raise ForbiddenError("Cannot generate a plan for another user ID")
     resolved_user_id = user_id or request.userId or f"usr_anon_{uuid.uuid4().hex[:8]}"
 
     if idempotency_key:

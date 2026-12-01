@@ -20,7 +20,7 @@ export function createApp(): Express {
       origin: config.corsOrigins,
       credentials: true,
       methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Authorization", "X-Request-Id", "X-User-Id", "X-User-Role", "X-User-Email"],
+      allowedHeaders: ["Content-Type", "Authorization", "X-Request-Id", "X-Internal-Secret", "X-User-Id", "X-User-Role", "X-User-Email"],
     })
   )
   app.use(cookieParser())

@@ -40,6 +40,10 @@ async def ingest_documents(
             raise ForbiddenError("Admin privileges required to ingest into the global knowledge collection")
         col_name = settings.CHROMA_GLOBAL_COLLECTION
     elif request.collection_name:
+        if settings.is_production and user_role != "admin":
+            expected_collection = f"fitness_user_{effective_user_id}" if effective_user_id else None
+            if request.collection_name != expected_collection:
+                raise ForbiddenError("Cannot ingest documents into another user's collection")
         col_name = request.collection_name
     elif effective_user_id:
         col_name = f"fitness_user_{effective_user_id}"

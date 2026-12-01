@@ -115,6 +115,7 @@ describe("Auth & Core Service — Users Domain", () => {
       .get(`/v1/users/${user1Id}`)
       .set("X-User-Id", user1Id)
       .set("X-User-Role", "user")
+      .set("X-Internal-Secret", "zenfit_internal_secret_key_change_in_prod")
 
     expect(res.status).toBe(200)
     expect(res.body.id).toBe(user1Id)

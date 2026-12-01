@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 import time
 import uuid
 from typing import AsyncGenerator
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, status, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
@@ -18,6 +18,7 @@ from app.core.logger import logger, configure_logging, log_context
 from app.core.errors import ZenFitException
 from app.api.health import router as health_router
 from app.api.v1.api import api_v1_router
+from app.core.security import verify_internal_secret
 from app.services.queue_publisher import queue_publisher
 
 
@@ -153,7 +154,7 @@ def create_application() -> FastAPI:
 
     # Legacy alias router for Next.js monolithic transition compatibility:
     # /api/ai-trainer/chat -> maps to /v1/chat
-    @app.post("/api/ai-trainer/chat", include_in_schema=False)
+    @app.post("/api/ai-trainer/chat", include_in_schema=False, dependencies=[Depends(verify_internal_secret)])
     async def legacy_chat_alias(request: Request):
         from app.api.v1.chat import chat_handler
         from app.schemas.chat import ChatRequest

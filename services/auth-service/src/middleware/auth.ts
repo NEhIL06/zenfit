@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express"
 import { verifyToken, VerifiedClaims } from "../security/jwt.js"
 import { config } from "../config/index.js"
+import { timingSafeEqual } from "node:crypto"
 
 export interface AuthenticatedUser {
   userId: string
@@ -25,6 +26,11 @@ export async function authenticateRequest(req: Request): Promise<AuthenticatedUs
   // 1. Check Gateway-injected headers (Zero-Trust boundary)
   const gatewayUserId = req.headers["x-user-id"] as string
   if (gatewayUserId) {
+    const suppliedSecret = req.headers["x-internal-secret"]
+    if (typeof suppliedSecret !== "string") return null
+    const expected = Buffer.from(config.internalSecret)
+    const supplied = Buffer.from(suppliedSecret)
+    if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return null
     return {
       userId: gatewayUserId,
       email: (req.headers["x-user-email"] as string) || "",
