@@ -20,7 +20,7 @@ type Router struct {
 	speechTarget *url.URL
 }
 
-func NewRouter(authURL, aiURL, speechURL string) (*Router, error) {
+func NewRouter(authURL, aiURL, speechURL, internalSecret string) (*Router, error) {
 	parsedAuth, err := url.Parse(authURL)
 	if err != nil {
 		return nil, err
@@ -35,16 +35,16 @@ func NewRouter(authURL, aiURL, speechURL string) (*Router, error) {
 	}
 
 	return &Router{
-		authProxy:    createReverseProxy(parsedAuth),
-		aiProxy:      createReverseProxy(parsedAI),
-		speechProxy:  createReverseProxy(parsedSpeech),
+		authProxy:    createReverseProxy(parsedAuth, internalSecret),
+		aiProxy:      createReverseProxy(parsedAI, internalSecret),
+		speechProxy:  createReverseProxy(parsedSpeech, internalSecret),
 		authTarget:   parsedAuth,
 		aiTarget:     parsedAI,
 		speechTarget: parsedSpeech,
 	}, nil
 }
 
-func createReverseProxy(target *url.URL) *httputil.ReverseProxy {
+func createReverseProxy(target *url.URL, internalSecret string) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
 	// High-performance pooled transport with HTTP keep-alive
@@ -60,6 +60,9 @@ func createReverseProxy(target *url.URL) *httputil.ReverseProxy {
 		originalDirector(req)
 		// Ensure Host matches the upstream host
 		req.Host = target.Host
+		if internalSecret != "" {
+			req.Header.Set("X-Internal-Secret", internalSecret)
+		}
 	}
 
 	// Resilient JSON error handling for downstream microservice timeouts

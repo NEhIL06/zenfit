@@ -8,9 +8,11 @@ Verifies all 6 Upgradation Pillars:
 6. Context-Aware Web Search Fallback & Agentic Tool Calling (generate_exercise_visual).
 """
 
+from unittest.mock import MagicMock
 import asyncio
 import pytest
-from app.services.embedding_service import embedding_service
+from app.config import settings
+from app.services.embedding_service import embedding_service, EmbeddingService, cosine_distance
 from app.services.redis_vss_service import redis_vss_service
 from app.services.rerank_service import rerank_service
 from app.services.query_translation_service import query_translation_service
@@ -27,27 +29,58 @@ def test_embedding_dimensions_and_normalization():
     norm = sum(x * x for x in vec) ** 0.5
     assert abs(norm - 1.0) < 1e-4
 
+    # Paraphrased / overlapping phrases must be significantly closer than unrelated phrases
+    v_paraphrase = embedding_service.embed_text("barbell squats biomechanics and form")
+    v_unrelated = embedding_service.embed_text("marathon carbohydrate hydration schedule")
+    assert cosine_distance(vec, v_paraphrase) < cosine_distance(vec, v_unrelated)
+
+
+def test_embedding_service_calls_gemini_embedding_001(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test_gemini_key")
+    monkeypatch.setattr(settings, "EMBEDDING_PROVIDER", "gemini")
+
+    svc = EmbeddingService(dim=768)
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"embeddings": [{"values": [3.0, 4.0] + [0.0] * 766}]}
+    mock_client = MagicMock()
+    mock_client.post.return_value = mock_resp
+    svc._http_client = mock_client
+
+    vec = svc.embed_text("barbell back squat")
+    assert len(vec) == 768
+    assert abs(vec[0] - 0.6) < 1e-6
+    assert abs(vec[1] - 0.8) < 1e-6
+    call_kwargs = mock_client.post.call_args
+    assert "gemini-embedding-001:batchEmbedContents" in call_kwargs.args[0]
+    assert call_kwargs.kwargs["json"]["requests"][0]["outputDimensionality"] == 768
+
 
 def test_redis_vss_semantic_cache_hit_and_miss():
     async def _test():
-        query = "How to perform barbell squat with good form"
+        cached_query = "How to perform barbell squat with good form"
+        paraphrased_query = "How to do barbell squats with good form"
         doc_ids = ["parent_squat_kinetics"]
 
         # Before caching: should be MISS
-        miss_res = await redis_vss_service.find_similar_passages(query, threshold_distance=0.08)
+        miss_res = await redis_vss_service.find_similar_passages(cached_query, threshold_distance=0.18)
         assert miss_res is None
 
         # Cache query vector -> doc IDs
-        stored = await redis_vss_service.store_query_passages(query, doc_ids, ttl=600)
+        stored = await redis_vss_service.store_query_passages(cached_query, doc_ids, ttl=600)
         assert stored is True
 
-        # Exact query: should be Cache HIT
-        hit_res = await redis_vss_service.find_similar_passages(query, threshold_distance=0.08)
+        # Paraphrased query: should be Semantic Cache HIT (not just exact string match)
+        hit_res = await redis_vss_service.find_similar_passages(paraphrased_query, threshold_distance=0.18)
         assert hit_res is not None
         assert hit_res == doc_ids
 
         # Unrelated query: should be Cache MISS
-        unrelated_res = await redis_vss_service.find_similar_passages("what is the best macro ratio for marathon running", threshold_distance=0.08)
+        unrelated_res = await redis_vss_service.find_similar_passages(
+            "what is the best macro ratio for marathon running",
+            threshold_distance=0.18,
+        )
         assert unrelated_res is None
 
     asyncio.run(_test())
@@ -213,3 +246,102 @@ def test_chat_sse_stream_tool_call_event(client):
     assert "generate_exercise_visual" in text
     assert "data:" in text
     assert '"done": true' in text
+
+
+def test_chroma_service_handles_201_add_and_v2_detection(monkeypatch):
+    from app.services.chroma_service import ChromaService
+
+    async def _test():
+        monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+        monkeypatch.setattr(settings, "GEMINI_API_KEY", "test_key")
+
+        svc = ChromaService()
+        svc.origin = "http://mock-chroma:8000"
+
+        class FakeResp:
+            def __init__(self, status_code, payload=None):
+                self.status_code = status_code
+                self._payload = payload or {}
+
+            def json(self):
+                return self._payload
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+        calls = []
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def get(self, url, headers=None):
+                calls.append(("GET", url))
+                if url.endswith("/api/v1/heartbeat"):
+                    return FakeResp(410)
+                if url.endswith("/api/v2/heartbeat"):
+                    return FakeResp(200)
+                if url.endswith("/collections/col_test"):
+                    return FakeResp(200, {"id": "col_uuid_1"})
+                return FakeResp(404)
+
+            async def post(self, url, json=None, headers=None):
+                calls.append(("POST", url))
+                if url.endswith("/collections"):
+                    return FakeResp(200, {"id": "col_uuid_1"})
+                if url.endswith("/col_uuid_1/add"):
+                    return FakeResp(201, True)
+                if url.endswith("/col_uuid_1/query"):
+                    return FakeResp(200, {
+                        "ids": [["doc_1"]],
+                        "documents": [["Barbell squat cue"]],
+                        "metadatas": [[{"source": "ChromaTest"}]],
+                        "distances": [[0.12]],
+                    })
+                return FakeResp(404)
+
+        import app.services.chroma_service as cs_mod
+        monkeypatch.setattr(cs_mod.httpx, "AsyncClient", FakeAsyncClient)
+        monkeypatch.setattr(cs_mod.embedding_service, "embed_batch", lambda docs: [[0.1] * 768 for _ in docs])
+        monkeypatch.setattr(cs_mod.embedding_service, "embed_text", lambda q: [0.1] * 768)
+
+        ids = await svc.add_documents(["Barbell squat cue"], collection_name="col_test")
+        assert len(ids) == 1
+        assert svc._api_version == "v2"
+        assert any("/api/v2/tenants/" in u and u.endswith("/add") for _, u in calls)
+
+        res = await svc.dense_search("squat", collection_name="col_test")
+        assert len(res) == 1
+        assert res[0]["content"] == "Barbell squat cue"
+
+    asyncio.run(_test())
+
+
+def test_chroma_service_production_does_not_silently_fallback(monkeypatch):
+    from app.services.chroma_service import ChromaService
+
+    async def _test():
+        monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+        monkeypatch.setattr(settings, "NODE_ENV", "production")
+
+        svc = ChromaService()
+        svc.origin = "http://unreachable-chroma:9999"
+
+        import app.services.chroma_service as cs_mod
+        monkeypatch.setattr(cs_mod.embedding_service, "embed_batch", lambda docs: [[0.1] * 768 for _ in docs])
+        monkeypatch.setattr(cs_mod.embedding_service, "embed_text", lambda q: [0.1] * 768)
+
+        with pytest.raises(RuntimeError, match="ChromaDB ingestion failed"):
+            await svc.add_documents(["test doc"], collection_name="col_prod")
+
+        results = await svc.dense_search("squat", collection_name="fitness_global_knowledge")
+        assert results == []
+
+    asyncio.run(_test())

@@ -146,6 +146,62 @@ export async function generateFitnessPlan(userDetails: Record<string, unknown>):
   return data as GeneratePlanResponse
 }
 
+export interface PlanJobAccepted {
+  job_id: string
+  status: string
+  message: string
+}
+
+export interface PlanJobStatus {
+  job_id: string
+  status: "PENDING" | "PROCESSING" | "COMPLETED" | "FAILED"
+  plan?: GeneratePlanResponse | null
+  error?: string | null
+}
+
+/**
+ * Enqueue asynchronous plan generation via Go API Gateway -> RabbitMQ -> Python worker.
+ */
+export async function generateFitnessPlanAsync(
+  userDetails: Record<string, unknown>,
+  idempotencyKey?: string
+): Promise<PlanJobAccepted> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" }
+  const key = idempotencyKey || (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `plan_${Date.now()}`)
+  headers["Idempotency-Key"] = key
+
+  const response = await fetch("/v1/plan/generate", {
+    method: "POST",
+    credentials: "include",
+    headers,
+    body: JSON.stringify(userDetails),
+  })
+
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => ({}))
+    throw new Error(errBody?.message || errBody?.error || `Failed to enqueue plan job (${response.status})`)
+  }
+
+  return response.json()
+}
+
+/**
+ * Poll persisted job lifecycle status from MongoDB via GET /v1/plan/jobs/:job_id.
+ */
+export async function getPlanJobStatus(jobId: string): Promise<PlanJobStatus> {
+  const response = await fetch(`/v1/plan/jobs/${encodeURIComponent(jobId)}`, {
+    method: "GET",
+    credentials: "include",
+  })
+
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => ({}))
+    throw new Error(errBody?.message || errBody?.error || `Failed to fetch job status (${response.status})`)
+  }
+
+  return response.json()
+}
+
 /**
  * Embed text using the HuggingFace inference API.
  *
@@ -164,9 +220,33 @@ export async function embedText(text: string): Promise<number[]> {
     return []
   }
 
+  const embedWithGemini = async (): Promise<number[]> => {
+    if (!process.env.GEMINI_API_KEY) return []
+    const res = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": process.env.GEMINI_API_KEY,
+        },
+        body: JSON.stringify({
+          model: "models/gemini-embedding-001",
+          content: { parts: [{ text }] },
+          outputDimensionality: 768,
+        }),
+      }
+    )
+    if (!res.ok) {
+      console.error("[AI] embedText Gemini error:", res.status, await res.text())
+      return []
+    }
+    const data = await res.json()
+    return Array.isArray(data?.embedding?.values) ? data.embedding.values : []
+  }
+
   if (!process.env.HF_API_KEY) {
-    console.warn("[AI] HF_API_KEY is missing; embeddings are disabled.")
-    return []
+    return embedWithGemini()
   }
 
   try {
@@ -184,12 +264,12 @@ export async function embedText(text: string): Promise<number[]> {
 
     if (response.status === 429) {
       showQuotaExceededToast("HuggingFace embedding API rate limit reached.", "text embedding")
-      return []
+      return embedWithGemini()
     }
 
     if (!response.ok) {
       console.error("[AI] embedText HF error:", response.status, await response.text())
-      return []
+      return embedWithGemini()
     }
 
     const raw = await response.text()
@@ -198,7 +278,7 @@ export async function embedText(text: string): Promise<number[]> {
     return embedding
   } catch (err) {
     console.error("[AI] embedText error:", err)
-    return []
+    return embedWithGemini()
   }
 }
 

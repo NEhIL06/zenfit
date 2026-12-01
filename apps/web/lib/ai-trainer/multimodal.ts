@@ -15,7 +15,7 @@ export class MultimodalProcessor {
   constructor() {
     this.gemini = new ChatGoogleGenerativeAI({
       apiKey: process.env.GEMINI_API_KEY || '',
-      model: 'gemini-2.0-flash-exp',
+      model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
     })
 
     this.nanobananaApiKey = process.env.NANOBANANA_API_KEY || ''

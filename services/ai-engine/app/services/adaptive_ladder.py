@@ -114,7 +114,10 @@ class AdaptiveRetrievalLadder:
         logger.info(f"[AdaptiveLadder] Round 1 MeSH query rewrite: '{r1_query}'")
 
         # Check if canonical query hits Redis VSS
-        vss_hit_ids = await self.redis_vss.find_similar_passages(r1_query, threshold_distance=0.08)
+        vss_hit_ids = await self.redis_vss.find_similar_passages(
+            r1_query,
+            threshold_distance=settings.REDIS_VSS_DISTANCE_THRESHOLD,
+        )
         if vss_hit_ids:
             logger.info(f"[AdaptiveLadder] Canonical MeSH query hit Redis VSS! Hydrating {len(vss_hit_ids)} passages.")
             hydrated = [parent_child_resolver.hydrate_parent({"id": pid}) for pid in vss_hit_ids]

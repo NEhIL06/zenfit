@@ -22,13 +22,33 @@ import (
 	"github.com/zenfit/api-gateway/internal/sse"
 )
 
+func logStructured(level, msg string) {
+	entry := map[string]interface{}{
+		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+		"level":     level,
+		"service":   "api-gateway",
+		"message":   msg,
+	}
+	if b, err := json.Marshal(entry); err == nil {
+		fmt.Println(string(b))
+		return
+	}
+	log.Printf("[%s] %s", level, msg)
+}
+
 func main() {
+	log.SetFlags(0)
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("Fatal: failed to load configuration: %v", err)
+		logStructured("FATAL", fmt.Sprintf("failed to load configuration: %v", err))
+		os.Exit(1)
+	}
+	if err := cfg.Validate(); err != nil {
+		logStructured("FATAL", err.Error())
+		os.Exit(1)
 	}
 
-	log.Printf("[INFO] Initializing ZenFit API Gateway in %s mode on port %s", cfg.Environment, cfg.Port)
+	logStructured("INFO", fmt.Sprintf("Initializing ZenFit API Gateway in %s mode on port %s", cfg.Environment, cfg.Port))
 
 	// 1. Initialize Redis Client (Persistent TCP connection pool)
 	var rdb *redis.Client
@@ -75,7 +95,7 @@ func main() {
 	)
 
 	// 6. Initialize Microservices Reverse Proxy
-	proxyRouter, err := proxy.NewRouter(cfg.AuthServiceURL, cfg.AIEngineURL, cfg.SpeechServiceURL)
+	proxyRouter, err := proxy.NewRouter(cfg.AuthServiceURL, cfg.AIEngineURL, cfg.SpeechServiceURL, cfg.InternalSecret)
 	if err != nil {
 		log.Fatalf("Fatal: failed to initialize microservices proxy: %v", err)
 	}
@@ -89,14 +109,18 @@ func main() {
 	mux.HandleFunc("/health", healthHandler.Live) // Alias
 
 	// B. Real-Time Embedded SSE Hub (/v1/events)
-	// Supports auth via query param or Authorization header
-	mux.Handle("/v1/events", authMw.OptionalAuth(sseHub))
-	mux.Handle("/api/v1/events", authMw.OptionalAuth(sseHub)) // Nginx alias
+	// Requires authentication (via Authorization header, zenfit_auth_token cookie, or ?token= query param)
+	mux.Handle("/v1/events", authMw.RequireAuth(sseHub))
+	mux.Handle("/api/v1/events", authMw.RequireAuth(sseHub)) // Nginx alias
 
-	// C. Internal Event Broadcast endpoint (for Python workers / load test mock events)
+	// C. Internal Event Broadcast endpoint (restricted to internal services via X-Internal-Secret)
 	mux.HandleFunc("/v1/events/publish", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if secret := r.Header.Get("X-Internal-Secret"); secret == "" || secret != cfg.InternalSecret {
+			http.Error(w, "Forbidden: invalid or missing internal authentication", http.StatusForbidden)
 			return
 		}
 		var req struct {
@@ -126,15 +150,19 @@ func main() {
 	mux.Handle("/api/auth/", authHandler)
 
 	// E. AI Inference Routes (Tier 2 Rate Limit: 10 req/min per user)
-	aiHandler := authMw.OptionalAuth(rateLimiter.LimitTier2AI(proxyRouter))
-	mux.Handle("/v1/chat", aiHandler)
-	mux.Handle("/v1/plan/", aiHandler)
-	mux.Handle("/v1/image/", aiHandler)
-	mux.Handle("/v1/quote", aiHandler)
-	mux.Handle("/v1/documents", aiHandler)
+	aiProtectedHandler := authMw.RequireAuth(rateLimiter.LimitTier2AI(proxyRouter))
+	mux.Handle("/v1/chat", aiProtectedHandler)
+	mux.Handle("/v1/plan/", aiProtectedHandler)
+	mux.Handle("/v1/image/", aiProtectedHandler)
+	mux.Handle("/v1/documents", aiProtectedHandler)
+	mux.Handle("/v1/quote/personalized", aiProtectedHandler)
+
+	// Public daily quote endpoint
+	aiPublicHandler := authMw.OptionalAuth(rateLimiter.LimitTier2AI(proxyRouter))
+	mux.Handle("/v1/quote", aiPublicHandler)
 
 	// F. Speech & Audio Service Routes (/v1/voice/*, /v1/transcribe)
-	speechHandler := authMw.OptionalAuth(proxyRouter)
+	speechHandler := authMw.RequireAuth(proxyRouter)
 	mux.Handle("/v1/voice/", speechHandler)
 	mux.Handle("/v1/transcribe", speechHandler)
 

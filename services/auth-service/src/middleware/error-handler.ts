@@ -12,14 +12,18 @@ export function requestLogger(req: Request, res: Response, next: NextFunction): 
   const start = Date.now()
   res.on("finish", () => {
     const duration = Date.now() - start
+    const level = res.statusCode >= 500 ? "ERROR" : res.statusCode >= 400 ? "WARN" : "INFO"
     const logObj = {
       timestamp: new Date().toISOString(),
+      level,
+      service: "auth-service",
+      request_id: req.requestId,
       requestId: req.requestId,
       method: req.method,
       path: req.originalUrl || req.url,
       status: res.statusCode,
-      durationMs: duration,
-      userId: req.user?.userId,
+      duration_ms: duration,
+      user_id: req.user?.userId,
     }
     // Only log in non-test environments or on errors
     if (process.env.NODE_ENV !== "test") {
@@ -42,7 +46,18 @@ export function errorHandler(err: any, req: Request, res: Response, _next: NextF
   }
 
   if (status >= 500 && process.env.NODE_ENV !== "test") {
-    console.error(`[Error] ${req.method} ${req.url}:`, err)
+    console.error(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: "ERROR",
+        service: "auth-service",
+        request_id: req.requestId,
+        method: req.method,
+        path: req.originalUrl || req.url,
+        status,
+        message: err.message,
+      })
+    )
   }
 
   res.status(status).json(responseBody)

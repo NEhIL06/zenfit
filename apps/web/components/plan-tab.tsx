@@ -1,10 +1,11 @@
 "use client"
 
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { motion } from "framer-motion"
 import { Sparkles, RefreshCw, Download, Dumbbell, Utensils, Lightbulb, Play, Image, ChevronRight } from "lucide-react"
-import { generateFitnessPlan } from "@/lib/gemini"
-import { generateImage } from "@/lib/storage"
+import { generateFitnessPlan, generateFitnessPlanAsync, getPlanJobStatus } from "@/lib/gemini"
+import { useZenFitSSE } from "@/lib/sse-client"
+import { generateImage, getUserById } from "@/lib/storage"
 import ImageGalleryModal from "@/components/image-gallery-modal"
 import VoicePlayer from "@/components/voice-player"
 import { toPng } from "html-to-image"
@@ -67,35 +68,131 @@ export default function PlanTab({ user, onUserUpdate }: PlanTabProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [confirmingAction, setConfirmingAction] = useState<"plan" | "meal" | null>(null)
   const [autoGenerating, setAutoGenerating] = useState(false)
+  const [activeJobId, setActiveJobId] = useState<string | null>(null)
+
+  const useBackendV1 = process.env.NEXT_PUBLIC_USE_BACKEND_V1 === "true"
+  const userRef = useRef(user)
+  useEffect(() => {
+    userRef.current = user
+  }, [user])
 
   const plan = user.plan
+
+  const applyCompletedJob = useCallback(async (jobId: string, knownPlan?: User["plan"]) => {
+    let resolvedPlan = knownPlan
+    if (!resolvedPlan) {
+      const status = await getPlanJobStatus(jobId).catch(() => null)
+      if (status?.status === "FAILED") {
+        setErrorMessage(status.error || "Background plan generation failed.")
+        setActiveJobId(null)
+        setAutoGenerating(false)
+        setRegenerating(false)
+        return
+      }
+      resolvedPlan = (status?.plan as User["plan"]) ?? undefined
+    }
+    if (!resolvedPlan && userRef.current.id) {
+      const refreshed = await getUserById(userRef.current.id).catch(() => null)
+      resolvedPlan = refreshed?.plan
+    }
+    if (resolvedPlan) {
+      onUserUpdate({ ...userRef.current, plan: resolvedPlan })
+      setActiveJobId(null)
+      setAutoGenerating(false)
+      setRegenerating(false)
+    }
+  }, [onUserUpdate])
+
+  const { isConnected: sseConnected } = useZenFitSSE({
+    userId: user.id,
+    enabled: useBackendV1 && Boolean(activeJobId),
+    onJobCompleted: (ev) => {
+      if (ev.job_id && ev.job_id === activeJobId) {
+        void applyCompletedJob(ev.job_id)
+      }
+    },
+    onJobFailed: (ev) => {
+      if (ev.job_id && ev.job_id === activeJobId) {
+        setErrorMessage(ev.error || "Background plan generation failed.")
+        setActiveJobId(null)
+        setAutoGenerating(false)
+        setRegenerating(false)
+      }
+    },
+  })
+
+  // Fallback polling when SSE is unavailable or disconnects during an active async job
+  useEffect(() => {
+    if (!useBackendV1 || !activeJobId) return
+
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const status = await getPlanJobStatus(activeJobId)
+        if (cancelled) return
+        if (status.status === "COMPLETED" && status.plan) {
+          await applyCompletedJob(activeJobId, status.plan as User["plan"])
+        } else if (status.status === "FAILED") {
+          setErrorMessage(status.error || "Background plan generation failed.")
+          setActiveJobId(null)
+          setAutoGenerating(false)
+          setRegenerating(false)
+        }
+      } catch {
+        // Transient polling error; retry on next tick while job is active
+      }
+    }
+
+    const timer = setInterval(poll, 2500)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [useBackendV1, activeJobId, applyCompletedJob])
 
   const handleInitialGenerate = useCallback(async () => {
     setAutoGenerating(true)
     setErrorMessage(null)
     try {
+      if (useBackendV1) {
+        const accepted = await generateFitnessPlanAsync({ ...buildPlanPayload(user), userId: user.id })
+        setActiveJobId(accepted.job_id)
+        return
+      }
       const newPlan = await generateFitnessPlan(buildPlanPayload(user))
       onUserUpdate({ ...user, plan: newPlan })
+      setAutoGenerating(false)
     } catch (error: unknown) {
       setErrorMessage(error instanceof Error ? error.message : "Failed to generate AI fitness plan.")
-    } finally {
       setAutoGenerating(false)
     }
-  }, [onUserUpdate, user])
+  }, [onUserUpdate, useBackendV1, user])
 
   useEffect(() => {
-    if (!plan && !autoGenerating) handleInitialGenerate()
-  }, [plan, autoGenerating, handleInitialGenerate])
+    if (!plan && !autoGenerating && !activeJobId && !errorMessage) handleInitialGenerate()
+  }, [plan, autoGenerating, activeJobId, errorMessage, handleInitialGenerate])
 
   const handleRegenerate = async () => {
     if (confirmingAction === "plan") {
       setConfirmingAction(null)
       setRegenerating(true)
       try {
+        if (useBackendV1) {
+          const accepted = await generateFitnessPlanAsync({
+            ...buildPlanPayload(user),
+            regenerationScope: "diet",
+            userId: user.id,
+          })
+          setActiveJobId(accepted.job_id)
+          return
+        }
         const newPlan = await generateFitnessPlan({ ...buildPlanPayload(user), regenerationScope: "diet" })
         onUserUpdate({ ...user, plan: newPlan })
-      } catch { setErrorMessage("Failed to regenerate plan") }
-      finally { setRegenerating(false) }
+        setRegenerating(false)
+      } catch {
+        setErrorMessage("Failed to regenerate plan")
+        setRegenerating(false)
+      }
     } else {
       setConfirmingAction("plan")
       setErrorMessage(null)
@@ -107,10 +204,21 @@ export default function PlanTab({ user, onUserUpdate }: PlanTabProps) {
       setConfirmingAction(null)
       setRegenerating(true)
       try {
+        if (useBackendV1) {
+          const accepted = await generateFitnessPlanAsync({
+            ...buildPlanPayload(user),
+            userId: user.id,
+          })
+          setActiveJobId(accepted.job_id)
+          return
+        }
         const newPlan = await generateFitnessPlan(buildPlanPayload(user))
         onUserUpdate({ ...user, plan: newPlan })
-      } catch { setErrorMessage("Failed to regenerate meal plan") }
-      finally { setRegenerating(false) }
+        setRegenerating(false)
+      } catch {
+        setErrorMessage("Failed to regenerate meal plan")
+        setRegenerating(false)
+      }
     } else {
       setConfirmingAction("meal")
       setErrorMessage(null)
@@ -194,6 +302,16 @@ export default function PlanTab({ user, onUserUpdate }: PlanTabProps) {
 
   return (
     <div className="space-y-6">
+      {/* Active Background Job Banner */}
+      {activeJobId && (
+        <div className="bg-emerald-950/60 border border-emerald-800/60 text-emerald-200 px-4 py-3 rounded-2xl text-sm flex items-center justify-between gap-4">
+          <span className="flex items-center gap-2">
+            <RefreshCw className="w-4 h-4 animate-spin text-emerald-400" />
+            Generating plan via worker (<code className="text-xs">{activeJobId}</code>) · {sseConnected ? "SSE live" : "polling status"}
+          </span>
+        </div>
+      )}
+
       {/* Error Banner */}
       {errorMessage && (
         <div className="bg-red-950/60 border border-red-800/60 text-red-200 px-4 py-3 rounded-2xl text-sm flex items-center justify-between gap-4">

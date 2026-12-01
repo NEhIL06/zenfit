@@ -15,7 +15,7 @@ except ImportError:
         Mistral = None
 from app.config import settings
 from app.core.logger import logger
-from app.core.circuit_breaker import mistral_breaker
+from app.core.circuit_breaker import mistral_breaker, gemini_breaker
 from app.core.errors import QuotaExceededError, ZenFitException
 
 
@@ -166,16 +166,23 @@ OUTPUT FORMAT (JSON Object ONLY, with NO extra markdown or formatting):
         provider = providers[(attempt - 1) % len(providers)]
         logger.info(f"[PlanWorker] Attempt {attempt} using {provider}")
         if provider == "gemini":
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
-                    headers={"x-goog-api-key": settings.GEMINI_API_KEY},
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                )
-                response.raise_for_status()
-                parts = response.json()["candidates"][0]["content"]["parts"]
-                content = "".join(part.get("text", "") for part in parts)
-                return self._parse_json_response(content)
+            async def _call_gemini():
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    response = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
+                        headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                        json={"contents": [{"parts": [{"text": prompt}]}]},
+                    )
+                    if response.status_code in (429, 503):
+                        raise QuotaExceededError(
+                            f"Gemini API temporarily unavailable (HTTP {response.status_code})"
+                        )
+                    response.raise_for_status()
+                    parts = response.json()["candidates"][0]["content"]["parts"]
+                    content = "".join(part.get("text", "") for part in parts)
+                    return self._parse_json_response(content)
+
+            return await gemini_breaker.call(_call_gemini)
 
         if not self.client:
             raise RuntimeError("Mistral plan generation API key is not configured")

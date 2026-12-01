@@ -1,18 +1,16 @@
-"""Upfront Query Translation Router (Phase 1 Pre-Retrieval).
-Implements Section 3.1 & Section 4.5 of ZenFit Architecture Specification:
-1. Structured QueryTranslationPlan executed in <35ms.
-2. 4 Execution Routes:
-   - direct: Strips conversational filler, extracts clean fitness entities.
-   - rag_fusion: Slang/vernacular translation into 3 orthogonal scientific queries.
-   - decomposition: Splits compound multi-intent into Sub-Query A (Diet) + Sub-Query B (Training).
-   - step_back: Splits kinetic pain/symptom into Specific Symptom + Foundational Principle.
-3. Parallel execution via asyncio.gather and Reciprocal Rank Fusion (RRF, k=60).
+"""Hybrid Query Translation & Routing Service (Pre-Retrieval).
+
+Uses a deterministic rule-based fast-path (<1ms) for known kinetic symptoms,
+compound diet+training requests, and common gym vernacular, with an optional
+bounded-timeout LLM query expansion path for ambiguous queries in production.
 """
 
+import json
 import re
 import asyncio
 from typing import List, Literal, Dict, Any, Optional
 from pydantic import BaseModel, Field
+from app.config import settings
 from app.core.logger import logger
 
 
@@ -61,7 +59,7 @@ CONVERSATIONAL_FILLERS = [
 
 
 class QueryTranslationService:
-    """Upfront Query Translation Router producing structured QueryTranslationPlan in <35ms."""
+    """Rule-based query router with optional LLM expansion for ambiguous queries."""
 
     def translate_query(self, query: str) -> QueryTranslationPlan:
         """Analyzes query semantics and generates structured translation plan."""
@@ -134,6 +132,45 @@ class QueryTranslationService:
         # Remove trailing punctuation
         cleaned = re.sub(r"[?!.,]+$", "", cleaned).strip()
         return cleaned or text.strip()
+
+    async def translate_query_async(self, query: str) -> QueryTranslationPlan:
+        """Runs deterministic routing first; expands long ambiguous queries via LLM when configured."""
+        plan = self.translate_query(query)
+        if plan.route != "direct" or settings.ENVIRONMENT == "test" or not settings.MISTRAL_API_KEY:
+            return plan
+
+        word_count = len(plan.search_queries[0].split())
+        if word_count < 4:
+            return plan
+
+        try:
+            from app.services.mistral_service import mistral_service
+
+            prompt = (
+                "Rewrite this fitness question into 1 or 2 concise exercise-science/nutrition "
+                "search queries as JSON {\"search_queries\": [...], \"extracted_entities\": [...]}. "
+                f"Question: {query}"
+            )
+            raw = await asyncio.wait_for(
+                mistral_service.generate_chat_text(prompt, max_tokens=120),
+                timeout=1.5,
+            )
+            match = re.search(r"\{[\s\S]*\}", raw)
+            if match:
+                parsed = json.loads(match.group(0))
+                queries = [str(q).strip() for q in parsed.get("search_queries", []) if str(q).strip()][:3]
+                entities = [str(e).strip() for e in parsed.get("extracted_entities", []) if str(e).strip()][:4]
+                if queries:
+                    return QueryTranslationPlan(
+                        route="rag_fusion" if len(queries) > 1 else "direct",
+                        reasoning="LLM-assisted search query expansion from deterministic fallback.",
+                        search_queries=queries,
+                        extracted_entities=entities or plan.extracted_entities,
+                    )
+        except Exception as err:
+            logger.debug(f"[QueryTranslation] LLM expansion skipped ({err}); keeping deterministic plan.")
+
+        return plan
 
 
 async def execute_upfront_hybrid_search(

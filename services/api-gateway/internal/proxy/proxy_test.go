@@ -70,7 +70,7 @@ func TestRouter_Forwarding(t *testing.T) {
 	}))
 	defer authMock.Close()
 
-	router, err := NewRouter(authMock.URL, aiMock.URL, speechMock.URL)
+	router, err := NewRouter(authMock.URL, aiMock.URL, speechMock.URL, "test-internal-secret")
 	if err != nil {
 		t.Fatalf("failed to create router: %v", err)
 	}

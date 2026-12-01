@@ -44,22 +44,25 @@ func NewValidator(rsaKeyPEM, rsaKeyPath, hs256Secret string) (*Validator, error)
 	// 1. Try loading RSA public key from direct PEM string
 	if strings.TrimSpace(rsaKeyPEM) != "" {
 		pubKey, err := parseRSAPublicKey([]byte(rsaKeyPEM))
-		if err == nil {
-			v.rsaPublicKey = pubKey
-			return v, nil
+		if err != nil {
+			return nil, fmt.Errorf("invalid JWT_PUBLIC_KEY PEM: %w", err)
 		}
+		v.rsaPublicKey = pubKey
+		return v, nil
 	}
 
 	// 2. Try loading RSA public key from file path
 	if strings.TrimSpace(rsaKeyPath) != "" {
 		data, err := os.ReadFile(rsaKeyPath)
-		if err == nil {
-			pubKey, err := parseRSAPublicKey(data)
-			if err == nil {
-				v.rsaPublicKey = pubKey
-				return v, nil
-			}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read JWT_PUBLIC_KEY_PATH (%s): %w", rsaKeyPath, err)
 		}
+		pubKey, err := parseRSAPublicKey(data)
+		if err != nil {
+			return nil, fmt.Errorf("invalid RSA public key in %s: %w", rsaKeyPath, err)
+		}
+		v.rsaPublicKey = pubKey
+		return v, nil
 	}
 
 	return v, nil

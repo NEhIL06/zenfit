@@ -1,26 +1,11 @@
-"""Next-Gen Agentic Self-RAG & Multi-Tenant Caching Pipeline.
-Implements the complete Upgraded Self-RAG Architecture from Section 3.1 & Section 8e:
-1. Intent & Modality Router (Fast zero-cost classification).
-2. Global Semantic Retrieval Cache via Redis VSS (Cosine Distance D <= 0.08, Similarity >= 0.92).
-   - Passage-ID pointers: cache HIT bypasses ChromaDB, BM25, and FlashRank (saves 150-250ms).
-3. Phase 1 Upfront Query Translation Router:
-   - direct, rag_fusion, decomposition, step_back (<35ms budget).
-   - Parallel hybrid search execution (Dense 768-dim + Sparse BM25 via ChromaDB with RRF k=60).
-   - Deduplicated Parent-Child chunk hydration.
-4. FlashRank Multilingual Cross-Encoder Reranking (ms-marco-MultiBERT-L-12, CPU-native ONNX <25ms).
-   - Confidence Gate (tau >= 0.65).
-5. Phase 2 Adaptive Re-Retrieval Ladder:
-   - Round 1 MeSH taxonomy shift with Redis VSS canonical check.
-   - Plateau Detection Circuit Breaker (delta < 0.05 fails over immediately).
-   - Round 2 Structural step-back relaxation.
-   - 220ms hard SLA retrieval timeout.
-6. Context-Aware Web Search Fallback Engine:
-   - DuckDuckGo + PubMed async querying with clinical Boolean synthesis and verified fallback.
-7. Zero-Leak Dynamic Context Assembly:
-   - Public scientific passages + active MongoDB user biometrics + bounded chat history.
-8. Generation Layer & Dual-Stream Output:
-   - Agentic Tool Calling (generate_exercise_visual emitting non-blocking tool_call events).
-   - Sentence-Boundary Pipelined Streaming Buffer (delimiters . ? ! \n) for sub-500ms TTFA.
+"""Self-RAG & Multi-Tenant Caching Pipeline for ZenFit AI Engine.
+
+1. Intent & Modality Classification (rule fast-path + LLM fallback).
+2. Semantic Retrieval Cache via Redis VSS (passage-ID pointers).
+3. Hybrid Query Routing + ChromaDB Dense/BM25 Search + Parent-Child Hydration.
+4. FlashRank Cross-Encoder Reranking & Confidence Gate (tau >= 0.65).
+5. Bounded Adaptive Re-Retrieval Ladder with DuckDuckGo/PubMed web fallback.
+6. Sentence-boundary streaming and visual exercise/meal tool calls.
 """
 
 import json
@@ -83,7 +68,7 @@ def classify_query_sync(query: str) -> str:
 
 
 class SelfRAGPipeline:
-    
+    """Self-RAG Orchestrator coordinating retrieval caching, reranking, and generation."""
 
     def __init__(self):
         self.chroma = chroma_service
@@ -196,8 +181,11 @@ class SelfRAGPipeline:
         retrieval_route = "direct"
         hydrated_passages: List[Dict[str, Any]] = []
 
-        # Step 2.1: Check Global Semantic Retrieval Cache via Redis VSS (@scope:public, D <= 0.08)
-        vss_cached_ids = await self.redis_vss.find_similar_passages(message, threshold_distance=0.08)
+        # Step 2.1: Check Global Semantic Retrieval Cache via Redis VSS (@scope:public)
+        vss_cached_ids = await self.redis_vss.find_similar_passages(
+            message,
+            threshold_distance=settings.REDIS_VSS_DISTANCE_THRESHOLD,
+        )
         if vss_cached_ids:
             cache_hit = True
             retrieval_route = "vss_semantic_cache_hit"
@@ -207,8 +195,8 @@ class SelfRAGPipeline:
                 for pid in vss_cached_ids
             ]
         else:
-            # Step 2.2: Phase 1 Upfront Query Translation Router
-            plan = self.translator.translate_query(message)
+            # Step 2.2: Phase 1 Query Translation Router
+            plan = await self.translator.translate_query_async(message)
             logger.info(f"[SelfRAG] Upfront Query Translation: route='{plan.route}', queries={plan.search_queries}")
 
             # Step 2.3: Parallel Hybrid Search Execution (ChromaDB Dense + Sparse with RRF k=60)

@@ -1,6 +1,6 @@
 """ZenFit AI Engine Service — Main FastAPI Application Entrypoint.
-Staff Engineer Grade: Lifespan management, correlation IDs, graceful shutdown,
-fail-closed production guards, and standardized error envelopes.
+Manages app lifespan, correlation IDs, graceful shutdown,
+production secret checks, and standardized error envelopes.
 """
 
 from contextlib import asynccontextmanager
@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import settings
-from app.core.logger import logger
+from app.core.logger import logger, configure_logging, log_context
 from app.core.errors import ZenFitException
 from app.api.health import router as health_router
 from app.api.v1.api import api_v1_router
@@ -25,6 +25,11 @@ from app.services.queue_publisher import queue_publisher
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Manages application startup checks and graceful shutdown routines."""
     # 1. Startup
+    configure_logging(
+        service_name="ai-engine",
+        level=settings.LOG_LEVEL,
+        json_format=True if (settings.is_production or settings.LOG_FORMAT.lower() == "json") else None,
+    )
     logger.info(f"Starting {settings.PROJECT_NAME} v{settings.VERSION} [{settings.ENVIRONMENT}]")
     try:
         settings.validate_production_secrets()
@@ -50,11 +55,13 @@ def create_application() -> FastAPI:
         redoc_url="/redoc",
     )
 
-    # 1. CORS Middleware
+    # 1. CORS Middleware (Prevent insecure allow_credentials=True with wildcard "*")
+    has_wildcard = "*" in settings.CORS_ORIGINS
+    configured_origins = [o for o in settings.CORS_ORIGINS if o != "*"]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.CORS_ORIGINS,
-        allow_credentials=True,
+        allow_origins=configured_origins if configured_origins else (["*"] if has_wildcard else []),
+        allow_credentials=not has_wildcard,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -66,22 +73,31 @@ def create_application() -> FastAPI:
         req_id = request.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex[:10]}"
         request.state.request_id = req_id
 
-        # Forward user identity if present in header
+        # Forward verified user identity if present in header
         user_id = request.headers.get("X-User-Id")
         if user_id:
             request.state.user_id = user_id
+        user_role = request.headers.get("X-User-Role")
+        if user_role:
+            request.state.user_role = user_role
 
-        response = await call_next(request)
-        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        with log_context(request_id=req_id, user_id=user_id or ""):
+            response = await call_next(request)
+            duration_ms = (time.perf_counter() - start_time) * 1000.0
 
-        response.headers["X-Request-Id"] = req_id
-        response.headers["X-Response-Time"] = f"{duration_ms:.2f}ms"
+            response.headers["X-Request-Id"] = req_id
+            response.headers["X-Response-Time"] = f"{duration_ms:.2f}ms"
 
-        # Log request summary
-        logger.info(
-            f"{request.method} {request.url.path} -> {response.status_code} ({duration_ms:.2f}ms)"
-        )
-        return response
+            logger.info(
+                f"{request.method} {request.url.path} -> {response.status_code} ({duration_ms:.2f}ms)",
+                extra={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": response.status_code,
+                    "duration_ms": round(duration_ms, 2),
+                },
+            )
+            return response
 
     # 3. Exception Handlers (Standardized ApiError Envelopes)
     @app.exception_handler(ZenFitException)
@@ -143,7 +159,8 @@ def create_application() -> FastAPI:
         from app.schemas.chat import ChatRequest
         body_json = await request.json()
         chat_req = ChatRequest(**body_json)
-        return await chat_handler(request, chat_req)
+        user_id = request.headers.get("X-User-Id") or getattr(request.state, "user_id", None)
+        return await chat_handler(request, chat_req, user_id=user_id)
 
     return app
 

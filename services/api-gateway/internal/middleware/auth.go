@@ -83,10 +83,19 @@ func extractToken(r *http.Request) string {
 		return strings.TrimSpace(authHeader[7:])
 	}
 
-	// Fallback to cookie
-	if cookie, err := r.Cookie("auth_token"); err == nil {
+	// Fallback to cookie (Next.js and auth-service set zenfit_auth_token)
+	if cookie, err := r.Cookie("zenfit_auth_token"); err == nil && cookie.Value != "" {
 		return cookie.Value
 	}
+	if cookie, err := r.Cookie("auth_token"); err == nil && cookie.Value != "" {
+		return cookie.Value
+	}
+
+	// Support query parameter token (used by browser EventSource/SSE)
+	if token := r.URL.Query().Get("token"); token != "" {
+		return token
+	}
+
 	return ""
 }
 

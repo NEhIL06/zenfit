@@ -49,15 +49,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1. Extract verified User ID from Context (injected by AuthMiddleware)
 	userID, _ := r.Context().Value(middleware.UserIDKey).(string)
 	if userID == "" {
-		// Fallback to query param (e.g. EventSource token passing)
-		userID = r.URL.Query().Get("userId")
-	}
-
-	if userID == "" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error": "Unauthorized: valid authentication token or userId required",
+			"error": "Unauthorized: valid authentication token required",
 		})
 		return
 	}
@@ -109,8 +104,14 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			// Worker completed job (e.g. plan generation / image generation completed)
-			fmt.Fprintf(w, "event: job_completed\ndata: %s\n\n", msg.Payload)
+			eventType := "job_completed"
+			var parsed map[string]interface{}
+			if err := json.Unmarshal([]byte(msg.Payload), &parsed); err == nil {
+				if t, ok := parsed["type"].(string); ok && t != "" {
+					eventType = t
+				}
+			}
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, msg.Payload)
 			flusher.Flush()
 
 		case ev := <-localCh:

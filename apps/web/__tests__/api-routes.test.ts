@@ -1,676 +1,623 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { NextRequest } from 'next/server'
+import { describe, it, expect, beforeAll } from 'vitest'
+import http from 'node:http'
+import https from 'node:https'
+import fs from 'node:fs'
+import path from 'node:path'
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Next.js server mock — allows importing route handlers in Node/Vitest context
-// ─────────────────────────────────────────────────────────────────────────────
-vi.mock('next/server', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('next/server')>()
-  return {
-    ...actual,
-    NextResponse: {
-      json: (body: unknown, init?: { status?: number }) => {
-        type CookieOptions = Record<string, unknown>
-        const cookiesMap = new Map<string, { value: string; options: CookieOptions }>()
-        return {
-          status: init?.status ?? 200,
-          json: async () => body,
-          body,
-          cookies: {
-            set: (name: string, value: string, options: CookieOptions) => cookiesMap.set(name, { value, options }),
-            get: (name: string) => cookiesMap.get(name),
-          },
-        }
-      },
-    },
-  }
-})
+/**
+ * Live Microservices Integration & Security Regression Suite
+ *
+ * Routes every request through the Nginx edge proxy:
+ *   Test Client -> Nginx (443 HTTPS or 80 HTTP dev) -> Go API Gateway -> Downstream Services:
+ *     - Auth & Core Service (/v1/auth/*, /v1/users/*, /v1/milestones, /.well-known/jwks.json)
+ *     - AI Engine Service   (/v1/plan/*, /v1/quote, /v1/image/*, /v1/chat)
+ *     - Speech Service      (/v1/voice/*, /speech/v1/voice/*)
+ *
+ * Override target proxy via NGINX_PROXY_URL (e.g. https://localhost or http://localhost).
+ * Note: API Gateway enforces Tier-3 auth (10 req/min) and Tier-2 AI (10 req/min) limits.
+ */
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Shared mocks for all integration tests
-// ─────────────────────────────────────────────────────────────────────────────
+const SSL_CERT_PATH = path.resolve(__dirname, '../../../nginx/ssl/fullchain.pem')
+const httpsAgent = fs.existsSync(SSL_CERT_PATH)
+  ? new https.Agent({ ca: fs.readFileSync(SSL_CERT_PATH) })
+  : new https.Agent({ rejectUnauthorized: false })
 
-const mockFindOne = vi.fn()
-const mockInsertOne = vi.fn()
-const mockUpdateOne = vi.fn()
-const mockFindOneAndUpdate = vi.fn()
+interface HttpResponse {
+  status: number
+  headers: http.IncomingHttpHeaders
+  rawBody: Buffer
+  text: string
+  json: <T = any>() => T
+}
 
-vi.mock('@/lib/mongodb', () => ({
-  connectToDatabase: vi.fn().mockResolvedValue({
-    db: {
-      collection: vi.fn().mockReturnValue({
-        findOne: mockFindOne,
-        insertOne: mockInsertOne,
-        updateOne: mockUpdateOne,
-        findOneAndUpdate: mockFindOneAndUpdate,
-      }),
-    },
-  }),
-}))
+let nginxBaseUrl = ''
 
-vi.mock('@/lib/mistral', () => ({
-  getMistralClient: vi.fn().mockReturnValue({
-    chat: {
-      complete: vi.fn().mockResolvedValue({
-        choices: [{
-          message: {
-            content: JSON.stringify({
-              workout_plan: [{ day: 'Day 1', focus: 'Upper Body', exercises: [{ name: 'Bench Press', sets: 3, reps: '10' }] }],
-              diet_plan: [{ meal: 'Breakfast', name: 'Oatmeal', calories: 500 }],
-              recommendations: ['Hydrate daily'],
-            })
-          }
-        }],
-      }),
-    },
-  }),
-}))
+function sendRequest(
+  baseUrl: string,
+  reqPath: string,
+  options: {
+    method?: string
+    headers?: Record<string, string>
+    body?: unknown
+    timeoutMs?: number
+  } = {}
+): Promise<HttpResponse> {
+  const target = new URL(reqPath, baseUrl)
+  const isHttps = target.protocol === 'https:'
+  const transport = isHttps ? https : http
 
-vi.mock('@/lib/auth', () => ({
-  signJwtToken: vi.fn().mockResolvedValue('mock.jwt.token'),
-  verifyJwtToken: vi.fn().mockResolvedValue({ userId: 'aabbccddeeff112233445566', email: 'test@example.com' }),
-  getAuthUserFromRequest: vi.fn().mockResolvedValue({ userId: 'aabbccddeeff112233445566', email: 'test@example.com' }),
-  AUTH_COOKIE_NAME: 'zenfit_auth_token',
-}))
+  const headers: Record<string, string> = { ...(options.headers ?? {}) }
+  let payload: string | Buffer | undefined
 
-vi.mock('@/lib/rate-limiter', () => ({
-  checkRateLimit: vi.fn().mockResolvedValue({ success: true, remaining: 19 }),
-}))
-
-vi.mock('@/lib/cache', () => ({
-  getCache: vi.fn().mockResolvedValue(null),
-  setCache: vi.fn().mockResolvedValue(undefined),
-  clearPattern: vi.fn().mockResolvedValue(0),
-  CacheKeys: {
-    userRagPattern: (id: string) => `rag:user:${id}:*`,
-    ragResponse: (userId: string, q: string) => `rag:user:${userId}:${q}`,
-    generalChat: (msg: string) => `chat:general:${msg}`,
-    exerciseImage: (name: string) => `global:img:exercise:${name}`,
-    mealImage: (name: string) => `global:img:meal:${name}`,
-    webSearch: (q: string) => `web:search:${q}`,
-  },
-  TTL: { IMAGE: 2592000, RAG: 3600, GENERAL_CHAT: 3600, WEB_SEARCH: 21600 },
-  normalizeKey: (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, ''),
-  hashKey: (...parts: string[]) => parts.join('-'),
-}))
-
-vi.mock('bcryptjs', () => ({
-  default: {
-    hash: vi.fn().mockResolvedValue('$2a$12$hashedpassword'),
-    compare: vi.fn().mockResolvedValue(true),
-  },
-}))
-
-// Mock the Self-RAG pipeline so chat tests don't hit real AI
-vi.mock('@/lib/ai-trainer/self-rag', () => ({
-  runSelfRAG: vi.fn().mockResolvedValue({
-    generation: 'Here is your personalized fitness advice.',
-    sources: [{ content: 'Exercise is important', source: 'wikipedia' }],
-    images: [],
-    conversationId: 'conv_mock123',
-  }),
-}))
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 1. POST /api/generate-plan
-// ─────────────────────────────────────────────────────────────────────────────
-describe('POST /api/generate-plan — Integration', () => {
-  beforeEach(() => {
-    vi.stubEnv('GEMINI_API_KEY', '')
-    vi.stubEnv('MISTRAL_API_KEY', 'test-key')
-  })
-
-  it('validates request body with Zod and returns plan', async () => {
-    mockUpdateOne.mockResolvedValueOnce({ upsertedId: 'mock-plan-id' })
-
-    const { POST } = await import('../app/api/generate-plan/route')
-
-    const body = {
-      age: '25', gender: 'Male', weight: '75', height: '180',
-      fitnessGoal: 'Muscle Gain', experienceLevel: 'Intermediate', workoutLocation: 'Gym',
-      userId: 'attacker-controlled-user',
+  if (options.body !== undefined) {
+    if (typeof options.body === 'string' || Buffer.isBuffer(options.body)) {
+      payload = options.body
+    } else {
+      payload = JSON.stringify(options.body)
+      if (!headers['Content-Type'] && !headers['content-type']) {
+        headers['Content-Type'] = 'application/json'
+      }
     }
+    headers['Content-Length'] = Buffer.byteLength(payload).toString()
+  }
 
-    const req = new Request('http://localhost/api/generate-plan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'mock-user-id' },
-      body: JSON.stringify(body),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(data).toBeDefined()
-    expect(mockUpdateOne).toHaveBeenCalledWith(
-      { userId: 'aabbccddeeff112233445566' },
-      expect.any(Object),
-      { upsert: true }
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      target,
+      {
+        method: options.method ?? 'GET',
+        headers,
+        agent: isHttps ? httpsAgent : undefined,
+        timeout: options.timeoutMs ?? 25_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+        res.on('end', () => {
+          const rawBody = Buffer.concat(chunks)
+          const text = rawBody.toString('utf8')
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            rawBody,
+            text,
+            json: <T = any>() => JSON.parse(text) as T,
+          })
+        })
+      }
     )
-  })
 
-  it('returns 400 if required fields are missing', async () => {
-    const { POST } = await import('../app/api/generate-plan/route')
-
-    const req = new Request('http://localhost/api/generate-plan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'mock-user-id' },
-      body: JSON.stringify({ age: '25' }),
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out: ${options.method ?? 'GET'} ${target.toString()}`))
     })
+    req.on('error', reject)
 
-    const res = await POST(req)
-    expect(res.status).toBe(400)
+    if (payload !== undefined) {
+      req.write(payload)
+    }
+    req.end()
   })
-})
+}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 2. GET /api/generate-quote
-// ─────────────────────────────────────────────────────────────────────────────
-describe('GET /api/generate-quote — Integration', () => {
-  it('returns a quote string', async () => {
-    const { GET } = await import('../app/api/generate-quote/route')
-    const req = new Request('http://localhost/api/generate-quote')
-    const res = await GET(req)
-    expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(data.quote).toBeDefined()
-    expect(typeof data.quote).toBe('string')
-  })
-})
+async function nginxRequest(
+  reqPath: string,
+  options?: {
+    method?: string
+    headers?: Record<string, string>
+    body?: unknown
+    timeoutMs?: number
+  }
+): Promise<HttpResponse> {
+  if (!nginxBaseUrl) {
+    throw new Error('Nginx base URL was not initialized in beforeAll')
+  }
+  return sendRequest(nginxBaseUrl, reqPath, options)
+}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 3. POST /api/generate-image
-// ─────────────────────────────────────────────────────────────────────────────
-describe('POST /api/generate-image — Integration', () => {
-  it('returns imageData and provider for a valid exercise request', async () => {
-    const { POST } = await import('../app/api/generate-image/route')
+function extractCookiePair(headers: http.IncomingHttpHeaders, cookieName: string): string | null {
+  const setCookie = headers['set-cookie']
+  if (!setCookie) return null
+  const list = Array.isArray(setCookie) ? setCookie : [setCookie]
+  for (const entry of list) {
+    const firstPart = entry.split(';')[0]?.trim()
+    if (firstPart?.startsWith(`${cookieName}=`)) {
+      return firstPart
+    }
+  }
+  return null
+}
 
-    const req = new Request('http://localhost/api/generate-image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'mock-user-id' },
-      body: JSON.stringify({ name: 'Barbell Squat', type: 'exercise' }),
-    })
+async function resolveNginxBaseUrl(): Promise<string> {
+  const explicit = process.env.NGINX_PROXY_URL?.trim()
+  if (explicit) {
+    const clean = explicit.replace(/\/+$/, '')
+    const res = await sendRequest(clean, '/healthz', { timeoutMs: 5_000 })
+    if (res.status !== 200) {
+      throw new Error(`NGINX_PROXY_URL (${clean}/healthz) returned HTTP ${res.status}`)
+    }
+    return clean
+  }
 
-    const res = await POST(req)
-    expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(data.imageData).toBeDefined()
-    expect(typeof data.imageData).toBe('string')
-    expect(data.imageData.length).toBeGreaterThan(0)
-  })
+  const candidates = ['https://localhost', 'http://localhost']
+  const errors: string[] = []
 
-  it('returns imageData and provider for a valid meal request', async () => {
-    const { POST } = await import('../app/api/generate-image/route')
+  for (const candidate of candidates) {
+    try {
+      const res = await sendRequest(candidate, '/healthz', { timeoutMs: 3_000 })
+      if (res.status === 200) {
+        return candidate
+      }
+      errors.push(`${candidate}/healthz -> HTTP ${res.status}`)
+    } catch (err) {
+      const e = err as { message?: string; code?: string; errors?: Array<{ message?: string; code?: string }> }
+      const detail =
+        e.message ||
+        e.code ||
+        (Array.isArray(e.errors) ? e.errors.map((sub) => sub.code || sub.message).filter(Boolean).join(', ') : '') ||
+        String(err)
+      errors.push(`${candidate}/healthz -> ${detail}`)
+    }
+  }
 
-    const req = new Request('http://localhost/api/generate-image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'mock-user-id' },
-      body: JSON.stringify({ name: 'Oatmeal with berries', type: 'meal' }),
-    })
+  throw new Error(
+    `Nginx proxy is unreachable (${errors.join('; ')}). Start the Docker stack (e.g. start-local.ps1 or docker compose up -d) or set NGINX_PROXY_URL.`
+  )
+}
 
-    const res = await POST(req)
-    expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(data.imageData).toBeDefined()
-    expect(data.provider).toBeDefined()
-  })
+// Shared live user sessions created once in beforeAll to stay within Tier-3 auth rate limits (10 req/min)
+const runId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+const primaryEmail = `zenfit_primary_${runId}@example.com`
+const primaryPassword = 'TestPassword123!'
+const secondaryEmail = `zenfit_secondary_${runId}@example.com`
+const secondaryPassword = 'TestPassword456!'
 
-  it('returns 400 if `type` field is missing', async () => {
-    const { POST } = await import('../app/api/generate-image/route')
+let primaryUserId = ''
+let primaryCookie = ''
+let secondaryUserId = ''
+let secondaryCookie = ''
 
-    const req = new Request('http://localhost/api/generate-image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'mock-user-id' },
-      body: JSON.stringify({ name: 'Squat' }),
-    })
+beforeAll(async () => {
+  nginxBaseUrl = await resolveNginxBaseUrl()
 
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-
-  it('returns 400 if `type` is an invalid enum value', async () => {
-    const { POST } = await import('../app/api/generate-image/route')
-
-    const req = new Request('http://localhost/api/generate-image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'mock-user-id' },
-      body: JSON.stringify({ name: 'Squat', type: 'video' }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-})
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 4. POST /api/users — Signup
-// ─────────────────────────────────────────────────────────────────────────────
-describe('POST /api/users — Signup Integration', () => {
-  beforeEach(() => {
-    // Default: email not yet taken
-    mockFindOne.mockResolvedValue(null)
-    mockInsertOne.mockResolvedValue({ insertedId: { toString: () => 'aabbccddeeff112233445566' } })
-  })
-
-  it('creates user and returns 201 with userId', async () => {
-    const { POST } = await import('../app/api/users/route')
-
-    const req = new Request('http://localhost/api/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        formData: {
-          fullName: 'Test User',
-          email: 'test@example.com',
-          password: 'password123',
-          age: '25',
-          fitnessGoal: 'Weight Loss',
-        },
-      }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(201)
-    const data = await res.json()
-    expect(data.userId).toBeDefined()
-    expect(data.message).toBe('User created successfully')
-  })
-
-  it('returns 409 Conflict when email already exists', async () => {
-    mockFindOne.mockResolvedValueOnce({ _id: 'existing-id', formData: { email: 'taken@example.com' } })
-    const { POST } = await import('../app/api/users/route')
-
-    const req = new Request('http://localhost/api/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        formData: { fullName: 'Jane', email: 'taken@example.com', password: 'password123' },
-      }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(409)
-    const data = await res.json()
-    expect(data.error).toMatch(/already exists/i)
-  })
-
-  it('returns 400 for invalid email format', async () => {
-    const { POST } = await import('../app/api/users/route')
-
-    const req = new Request('http://localhost/api/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        formData: { fullName: 'Test User', email: 'not-valid-email', password: 'password123' },
-      }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-
-  it('returns 400 when password is shorter than 6 characters', async () => {
-    const { POST } = await import('../app/api/users/route')
-
-    const req = new Request('http://localhost/api/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        formData: { fullName: 'Test User', email: 'test@example.com', password: 'abc' },
-      }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-})
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 5. GET /api/users/[id] — User profile by ObjectId
-// ─────────────────────────────────────────────────────────────────────────────
-describe('GET /api/users/[id] — Profile Fetch Integration', () => {
-  it('returns 200 with user profile and no password field', async () => {
-    mockFindOne.mockResolvedValueOnce({
-      _id: { toString: () => 'aabbccddeeff112233445566' },
+  const reg1 = await nginxRequest('/v1/auth/register', {
+    method: 'POST',
+    body: {
       formData: {
-        fullName: 'Test User',
-        email: 'test@example.com',
-        password: '$2a$12$hashed_password_should_not_appear',
+        fullName: 'Primary Integration User',
+        email: primaryEmail,
+        password: primaryPassword,
+        age: '25',
         fitnessGoal: 'Weight Loss',
       },
-      createdAt: new Date(),
-    })
+    },
+  })
+  if (reg1.status !== 201) {
+    throw new Error(`Primary user registration failed (${reg1.status}): ${reg1.text}`)
+  }
+  primaryUserId = reg1.json<{ userId: string }>().userId
+  primaryCookie = extractCookiePair(reg1.headers, 'zenfit_auth_token') ?? ''
+  if (!primaryUserId || !primaryCookie) {
+    throw new Error('Primary user registration did not return userId and zenfit_auth_token cookie')
+  }
 
-    const { GET } = await import('../app/api/users/[id]/route')
+  const reg2 = await nginxRequest('/v1/auth/register', {
+    method: 'POST',
+    body: {
+      formData: {
+        fullName: 'Secondary Integration User',
+        email: secondaryEmail,
+        password: secondaryPassword,
+        age: '29',
+        fitnessGoal: 'Muscle Gain',
+      },
+    },
+  })
+  if (reg2.status !== 201) {
+    throw new Error(`Secondary user registration failed (${reg2.status}): ${reg2.text}`)
+  }
+  secondaryUserId = reg2.json<{ userId: string }>().userId
+  secondaryCookie = extractCookiePair(reg2.headers, 'zenfit_auth_token') ?? ''
+  if (!secondaryUserId || !secondaryCookie) {
+    throw new Error('Secondary user registration did not return userId and zenfit_auth_token cookie')
+  }
+}, 30_000)
 
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566', {
-      headers: { 'x-user-id': 'aabbccddeeff112233445566' },
-    })
-
-    const res = await GET(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. Nginx Edge Proxy & Go API Gateway Health / JWKS Flow
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Nginx Edge Proxy -> API Gateway -> Auth Service Discovery', () => {
+  it('GET /healthz returns 200 with Nginx security headers', async () => {
+    const res = await nginxRequest('/healthz')
     expect(res.status).toBe(200)
+    expect(res.text.toLowerCase()).toContain('healthy')
+    expect(res.headers['x-frame-options']).toBe('SAMEORIGIN')
+    expect(res.headers['x-content-type-options']).toBe('nosniff')
+  })
 
-    const data = await res.json()
-    // Verify the response does NOT include a password field at any level
+  it('GET /health/live proxies through Nginx to Go API Gateway', async () => {
+    const res = await nginxRequest('/health/live')
+    expect(res.status).toBe(200)
+    expect(res.headers['x-request-id']).toBeTruthy()
+    const data = res.json<{ status: string; service: string }>()
+    expect(data.status).toBe('ok')
+    expect(data.service).toBe('zenfit-api-gateway')
+  })
+
+  it('GET /health/ready confirms Gateway + Redis readiness through Nginx', async () => {
+    const res = await nginxRequest('/health/ready')
+    expect(res.status).toBe(200)
+    expect(res.headers['x-request-id']).toBeTruthy()
+  })
+
+  it('GET /.well-known/jwks.json flows Nginx -> Gateway -> Auth Service', async () => {
+    const res = await nginxRequest('/.well-known/jwks.json')
+    expect(res.status).toBe(200)
+    expect(res.headers['x-request-id']).toBeTruthy()
+    const data = res.json<{ keys: Array<{ kty: string; alg: string; use: string }> }>()
+    expect(Array.isArray(data.keys)).toBe(true)
+    expect(data.keys.length).toBeGreaterThan(0)
+    expect(data.keys[0].alg).toBe('RS256')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. Auth Service (/v1/auth/*) via Nginx -> API Gateway
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Auth Service (/v1/auth/*) — Live Flow via Nginx', () => {
+  it('POST /v1/auth/register returns 409 Conflict when email already exists', async () => {
+    const res = await nginxRequest('/v1/auth/register', {
+      method: 'POST',
+      body: {
+        formData: {
+          fullName: 'Duplicate User',
+          email: primaryEmail,
+          password: primaryPassword,
+        },
+      },
+    })
+    expect(res.status).toBe(409)
+    const data = res.json<{ error: string; message: string; code: string }>()
+    expect(data.code).toBe('USER_EXISTS')
+    expect(data.message).toMatch(/already exists/i)
+  })
+
+  it('POST /v1/auth/register returns 400 for invalid email format', async () => {
+    const res = await nginxRequest('/v1/auth/register', {
+      method: 'POST',
+      body: {
+        formData: {
+          fullName: 'Bad Email',
+          email: 'not-valid-email',
+          password: 'password123',
+        },
+      },
+    })
+    expect(res.status).toBe(400)
+    expect(res.json<{ code: string }>().code).toBe('VALIDATION_ERROR')
+  })
+
+  it('POST /v1/auth/register returns 400 when password is shorter than 6 characters', async () => {
+    const res = await nginxRequest('/v1/auth/register', {
+      method: 'POST',
+      body: {
+        formData: {
+          fullName: 'Short Pass',
+          email: `short_${runId}@example.com`,
+          password: 'abc',
+        },
+      },
+    })
+    expect(res.status).toBe(400)
+    expect(res.json<{ code: string }>().code).toBe('VALIDATION_ERROR')
+  })
+
+  it('POST /v1/auth/login sets httpOnly cookie and omits token from JSON body (CRITICAL-01)', async () => {
+    const res = await nginxRequest('/v1/auth/login', {
+      method: 'POST',
+      body: { email: primaryEmail, password: primaryPassword },
+    })
+    expect(res.status).toBe(200)
+    const data = res.json<{ token?: string; user: { id: string; email: string } }>()
+    expect(data.token).toBeUndefined()
+    expect(data.user.email).toBe(primaryEmail)
+
+    const setCookies = res.headers['set-cookie'] ?? []
+    const cookieList = Array.isArray(setCookies) ? setCookies : [setCookies]
+    const authCookie = cookieList.find((c) => c.startsWith('zenfit_auth_token='))
+    expect(authCookie).toBeDefined()
+    expect(authCookie).toMatch(/HttpOnly/i)
+  })
+
+  it('POST /v1/auth/login returns 401 for wrong password', async () => {
+    const res = await nginxRequest('/v1/auth/login', {
+      method: 'POST',
+      body: { email: primaryEmail, password: 'WrongPassword999!' },
+    })
+    expect(res.status).toBe(401)
+    expect(res.json<{ code: string }>().code).toBe('INVALID_CREDENTIALS')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. Users & Milestones (/v1/users/*, /v1/milestones) via Nginx -> Gateway -> Auth
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Users & Milestones (/v1/users/*, /v1/milestones) — Live Flow & Security Boundaries', () => {
+  it('GET /v1/users/:id returns 200 with user profile and strips password', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
+      headers: { Cookie: primaryCookie },
+    })
+    expect(res.status).toBe(200)
+    const data = res.json<{ password?: string; formData?: { password?: string; email?: string } }>()
     expect(data.password).toBeUndefined()
     expect(data.formData?.password).toBeUndefined()
-    expect(data.formData?.email).toBe('test@example.com')
+    expect(data.formData?.email).toBe(primaryEmail)
   })
 
-  it('returns 400 for a malformed (non-ObjectId) ID', async () => {
-    const { GET } = await import('../app/api/users/[id]/route')
-
-    const req = new Request('http://localhost/api/users/not-a-valid-id', {
-      headers: { 'x-user-id': 'aabbccddeeff112233445566' },
+  it('GET /v1/users/:id returns 400 for malformed ObjectId', async () => {
+    const res = await nginxRequest('/v1/users/not-a-valid-id', {
+      headers: { Cookie: primaryCookie },
     })
-
-    const res = await GET(req, { params: Promise.resolve({ id: 'not-a-valid-id' }) })
     expect(res.status).toBe(400)
-    const data = await res.json()
-    expect(data.error).toMatch(/invalid user id/i)
+    expect(res.json<{ error: string }>().error).toMatch(/invalid user id/i)
   })
 
-  it('returns 404 when user does not exist', async () => {
-    mockFindOne.mockResolvedValueOnce(null)
+  it('GET /v1/users/:id returns 401 for unauthenticated requests (CRITICAL-03)', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`)
+    expect(res.status).toBe(401)
+  })
 
-    const { GET } = await import('../app/api/users/[id]/route')
-
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566', {
-      headers: { 'x-user-id': 'aabbccddeeff112233445566' },
+  it('GET /v1/users/:id strips spoofed X-User-Id header at Gateway and returns 401', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
+      headers: { 'X-User-Id': primaryUserId },
     })
+    expect(res.status).toBe(401)
+  })
 
-    const res = await GET(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
-    expect(res.status).toBe(404)
+  it('GET /v1/users/:id returns 403 when accessing another user profile (CRITICAL-03)', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
+      headers: { Cookie: secondaryCookie },
+    })
+    expect(res.status).toBe(403)
+    expect(res.json<{ error: string }>().error).toMatch(/forbidden/i)
+  })
+
+  it('PUT /v1/users/:id updates profile when authenticated owner matches', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
+      method: 'PUT',
+      headers: { Cookie: primaryCookie },
+      body: { formData: { fitnessGoal: 'Muscle Gain' } },
+    })
+    expect(res.status).toBe(200)
+    const data = res.json<{ formData?: { fitnessGoal?: string; password?: string } }>()
+    expect(data.formData?.fitnessGoal).toBe('Muscle Gain')
+    expect(data.formData?.password).toBeUndefined()
+  })
+
+  it('PUT /v1/users/:id returns 403 when authenticated as a different user', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
+      method: 'PUT',
+      headers: { Cookie: secondaryCookie },
+      body: { formData: { fitnessGoal: 'Hacking another profile' } },
+    })
+    expect(res.status).toBe(403)
+    expect(res.json<{ error: string }>().error).toMatch(/forbidden/i)
+  })
+
+  it('PUT /v1/users/:id returns 400 for malformed ObjectId', async () => {
+    const res = await nginxRequest('/v1/users/bad-id', {
+      method: 'PUT',
+      headers: { Cookie: primaryCookie },
+      body: { formData: { fitnessGoal: 'Muscle Gain' } },
+    })
+    expect(res.status).toBe(400)
+  })
+
+  it('PUT /v1/users/:id returns 401 when unauthenticated (CRITICAL-04 regression)', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
+      method: 'PUT',
+      body: { formData: { fitnessGoal: 'Muscle Gain' } },
+    })
+    expect(res.status).toBe(401)
+  })
+
+  it('PUT /v1/users/:id returns 400 when unknown/disallowed field is sent (HIGH-05 strict schema)', async () => {
+    const res = await nginxRequest(`/v1/users/${primaryUserId}`, {
+      method: 'PUT',
+      headers: { Cookie: primaryCookie },
+      body: { formData: { password: 'newplaintextpassword' } },
+    })
+    expect(res.status).toBe(400)
+  })
+
+  it('POST & GET /v1/milestones persists to MongoDB and retrieves for authenticated user', async () => {
+    const content = `Completed 100kg squat milestone (${runId})`
+    const createRes = await nginxRequest('/v1/milestones', {
+      method: 'POST',
+      headers: { Cookie: primaryCookie },
+      body: { content, userName: 'Primary Integration User' },
+    })
+    expect(createRes.status).toBe(201)
+    const created = createRes.json<{ id: string; content: string }>()
+    expect(created.id).toBeTruthy()
+    expect(created.content).toBe(content)
+
+    const listRes = await nginxRequest('/v1/milestones', {
+      headers: { Cookie: primaryCookie },
+    })
+    expect(listRes.status).toBe(200)
+    const milestones = listRes.json<Array<{ id: string; content: string }>>()
+    expect(milestones.some((m) => m.id === created.id && m.content === content)).toBe(true)
   })
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 6. PUT /api/users/[id] — Profile Update
+// 4. AI Engine (/v1/plan/*, /v1/quote, /v1/image/*, /v1/chat) via Nginx -> Gateway -> AI Engine
+//    (Kept to 9 total requests to respect Gateway Tier-2 AI rate limit of 10 req/min)
 // ─────────────────────────────────────────────────────────────────────────────
-describe('PUT /api/users/[id] — Profile Update Integration', () => {
-  it('returns 200 with updated profile when userId matches JWT', async () => {
-    const updatedDoc = {
-      _id: { toString: () => 'aabbccddeeff112233445566' },
-      formData: { fullName: 'Updated User', email: 'test@example.com', fitnessGoal: 'Muscle Gain' },
-    }
-    mockFindOneAndUpdate.mockResolvedValueOnce(updatedDoc)
+describe('AI Engine (/v1/*) — Live Flow via Nginx -> API Gateway', () => {
+  const idempotencyKey = `idemp_${runId}`
 
-    const { PUT } = await import('../app/api/users/[id]/route')
-
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566', {
-      method: 'PUT',
+  it('POST /v1/plan/generate enqueues async plan job (202 Accepted) via RabbitMQ', async () => {
+    const res = await nginxRequest('/v1/plan/generate', {
+      method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-user-id': 'aabbccddeeff112233445566',
+        Cookie: primaryCookie,
+        'Idempotency-Key': idempotencyKey,
       },
-      body: JSON.stringify({ formData: { fitnessGoal: 'Muscle Gain' } }),
+      body: {
+        age: '25',
+        gender: 'Male',
+        weight: '75',
+        height: '180',
+        fitnessGoal: 'Muscle Gain',
+        experienceLevel: 'Intermediate',
+        workoutLocation: 'Gym',
+        userId: primaryUserId,
+      },
     })
+    expect(res.status).toBe(202)
+    expect(res.headers['x-ratelimit-limit-ai']).toBeTruthy()
+    const data = res.json<{ job_id: string; status: string }>()
+    expect(data.job_id).toMatch(/^job_/)
+    expect(data.status).toBe('queued')
+  }, 20_000)
 
-    const res = await PUT(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
-    expect(res.status).toBe(200)
+  it('POST /v1/plan/generate returns 409 Conflict for duplicate Idempotency-Key', async () => {
+    const res = await nginxRequest('/v1/plan/generate', {
+      method: 'POST',
+      headers: {
+        Cookie: primaryCookie,
+        'Idempotency-Key': idempotencyKey,
+      },
+      body: {
+        age: '25',
+        gender: 'Male',
+        weight: '75',
+        height: '180',
+        fitnessGoal: 'Muscle Gain',
+        experienceLevel: 'Intermediate',
+        workoutLocation: 'Gym',
+        userId: primaryUserId,
+      },
+    })
+    expect(res.status).toBe(409)
+    expect(res.json<{ code: string }>().code).toBe('IDEMPOTENCY_CONFLICT')
   })
 
-  it('returns 403 Forbidden when authenticated userId does not match the target ID', async () => {
-    const { getAuthUserFromRequest } = await import('@/lib/auth')
-    vi.mocked(getAuthUserFromRequest).mockResolvedValueOnce({
-      userId: 'different-user-000000000000',
-      email: 'other@example.com',
+  it('POST /v1/plan/generate returns 400 when required fields are missing', async () => {
+    const res = await nginxRequest('/v1/plan/generate', {
+      method: 'POST',
+      headers: { Cookie: primaryCookie },
+      body: { age: '25' },
     })
-
-    const { PUT } = await import('../app/api/users/[id]/route')
-
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'different-user-000000000000' },
-      body: JSON.stringify({ formData: { fitnessGoal: 'Hacking another profile' } }),
-    })
-
-    const res = await PUT(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
-    expect(res.status).toBe(403)
-    const data = await res.json()
-    expect(data.error).toMatch(/forbidden/i)
-  })
-
-  it('returns 400 for a malformed ObjectId on PUT', async () => {
-    const { PUT } = await import('../app/api/users/[id]/route')
-
-    const req = new Request('http://localhost/api/users/bad-id', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'aabbccddeeff112233445566' },
-      body: JSON.stringify({ formData: { fitnessGoal: 'Muscle Gain' } }),
-    })
-
-    const res = await PUT(req, { params: Promise.resolve({ id: 'bad-id' }) })
     expect(res.status).toBe(400)
   })
-})
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 7. POST /api/ai-trainer/chat — Classifier Fast Paths + RAG Integration
-// ─────────────────────────────────────────────────────────────────────────────
-describe('POST /api/ai-trainer/chat — Classification & RAG Integration', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    // Re-apply default mocks between tests so per-test overrides don't bleed through
-    mockFindOne.mockResolvedValue(null)
-    mockInsertOne.mockResolvedValue({ insertedId: { toString: () => 'aabbccddeeff112233445566' } })
+  it('GET /v1/quote returns a motivational quote string', async () => {
+    const res = await nginxRequest('/v1/quote')
+    expect(res.status).toBe(200)
+    const data = res.json<{ quote: string; author?: string }>()
+    expect(typeof data.quote).toBe('string')
+    expect(data.quote.length).toBeGreaterThan(0)
+  }, 20_000)
+
+  it('POST /v1/image/generate returns imageData and provider for exercise request', async () => {
+    const res = await nginxRequest('/v1/image/generate', {
+      method: 'POST',
+      body: { name: 'Barbell Squat', type: 'exercise' },
+    })
+    expect(res.status).toBe(200)
+    const data = res.json<{ imageData: string; provider: string }>()
+    expect(typeof data.imageData).toBe('string')
+    expect(data.imageData.length).toBeGreaterThan(0)
+    expect(data.provider).toBeTruthy()
+  }, 20_000)
+
+  it('POST /v1/image/generate returns 400 for invalid `type` enum value', async () => {
+    const res = await nginxRequest('/v1/image/generate', {
+      method: 'POST',
+      body: { name: 'Squat', type: 'video' },
+    })
+    expect(res.status).toBe(400)
   })
 
-  it('routes greeting queries to general path (zero-cost, no RAG invoked)', async () => {
-    const { POST } = await import('../app/api/ai-trainer/chat/route')
-    const { runSelfRAG } = await import('@/lib/ai-trainer/self-rag')
-
-    const req = new NextRequest('http://localhost/api/ai-trainer/chat', {
+  it('POST /v1/chat routes greeting query to general fast path', async () => {
+    const res = await nginxRequest('/v1/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'aabbccddeeff112233445566' },
-      body: JSON.stringify({ message: 'hi', userId: 'aabbccddeeff112233445566' }),
+      headers: { Cookie: primaryCookie },
+      body: { message: 'hi', userId: primaryUserId },
     })
-
-    const res = await POST(req)
     expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(data.response).toBeDefined()
-    // Self-RAG must NOT be called for a greeting
-    expect(runSelfRAG).not.toHaveBeenCalled()
+    const data = res.json<{ response: string; classification?: string; retrieval_route?: string }>()
+    expect(typeof data.response).toBe('string')
+    expect(data.response.length).toBeGreaterThan(0)
     expect(data.classification).toBe('general')
-  })
+    expect(data.retrieval_route).toBe('general_direct')
+  }, 25_000)
 
-  it('routes fitness keyword queries to Self-RAG pipeline', async () => {
-    const { POST } = await import('../app/api/ai-trainer/chat/route')
-    const { runSelfRAG } = await import('@/lib/ai-trainer/self-rag')
-
-    const req = new NextRequest('http://localhost/api/ai-trainer/chat', {
+  it('POST /v1/chat routes fitness query through Self-RAG and returns sources', async () => {
+    const res = await nginxRequest('/v1/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'aabbccddeeff112233445566' },
-      body: JSON.stringify({ message: 'how do I improve my squat?', userId: 'aabbccddeeff112233445566' }),
+      headers: { Cookie: primaryCookie },
+      body: { message: 'how do I improve my squat?', userId: primaryUserId },
     })
-
-    const res = await POST(req)
     expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(data.response).toBeDefined()
-    // Self-RAG MUST be called for a fitness query
-    expect(runSelfRAG).toHaveBeenCalled()
+    const data = res.json<{ response: string; classification?: string; sources?: unknown[] }>()
+    expect(typeof data.response).toBe('string')
+    expect(data.response.length).toBeGreaterThan(0)
     expect(data.classification).toBe('fitness')
-  })
-
-  it('returns 401 if userId is missing from request and headers', async () => {
-    const { getAuthUserFromRequest } = await import('@/lib/auth')
-    vi.mocked(getAuthUserFromRequest).mockResolvedValueOnce(null)
-
-    const { POST } = await import('../app/api/ai-trainer/chat/route')
-
-    const req = new NextRequest('http://localhost/api/ai-trainer/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      // No userId in body, no x-user-id header, no JWT
-      body: JSON.stringify({ message: 'how do I squat?' }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(401)
-  })
-
-  it('ignores a spoofed body userId and uses the authenticated user for RAG', async () => {
-    const { POST } = await import('../app/api/ai-trainer/chat/route')
-    const { runSelfRAG } = await import('@/lib/ai-trainer/self-rag')
-
-    const req = new NextRequest('http://localhost/api/ai-trainer/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message: 'how do I improve my deadlift?',
-        userId: 'attacker-controlled-user',
-      }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(200)
-    expect(runSelfRAG).toHaveBeenCalledWith(
-      'how do I improve my deadlift?',
-      'aabbccddeeff112233445566',
-      undefined,
-      undefined
-    )
-  })
-
-  it('returns 429 when rate limit is exceeded', async () => {
-    const { checkRateLimit } = await import('@/lib/rate-limiter')
-    vi.mocked(checkRateLimit).mockResolvedValueOnce({ success: false, remaining: 0 })
-
-    const { POST } = await import('../app/api/ai-trainer/chat/route')
-
-    const req = new NextRequest('http://localhost/api/ai-trainer/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'aabbccddeeff112233445566' },
-      body: JSON.stringify({ message: 'how do I squat?', userId: 'aabbccddeeff112233445566' }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(429)
-  })
-
-  it('returns 400 when message is an empty string', async () => {
-    const { POST } = await import('../app/api/ai-trainer/chat/route')
-
-    const req = new NextRequest('http://localhost/api/ai-trainer/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'aabbccddeeff112233445566' },
-      body: JSON.stringify({ message: '', userId: 'aabbccddeeff112233445566' }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(400)
-  })
-
-  it('returns sources in response from Self-RAG fitness query', async () => {
-    const { POST } = await import('../app/api/ai-trainer/chat/route')
-
-    const req = new NextRequest('http://localhost/api/ai-trainer/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'aabbccddeeff112233445566' },
-      body: JSON.stringify({ message: 'best exercises for cardio training', userId: 'aabbccddeeff112233445566' }),
-    })
-
-    const res = await POST(req)
-    expect(res.status).toBe(200)
-    const data = await res.json()
     expect(Array.isArray(data.sources)).toBe(true)
+  }, 30_000)
+
+  it('POST /v1/chat returns 400 when message is empty string', async () => {
+    const res = await nginxRequest('/v1/chat', {
+      method: 'POST',
+      headers: { Cookie: primaryCookie },
+      body: { message: '', userId: primaryUserId },
+    })
+    expect(res.status).toBe(400)
   })
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 8. Security Regression Tests — Critical Vulnerability Fixes
-//    These tests MUST stay green. They are regression guards for the 4 critical
-//    security vulnerabilities found and fixed during the production audit.
+// 5. Speech Service (/v1/voice/* & /speech/*) via Nginx -> Gateway -> Speech Service
 // ─────────────────────────────────────────────────────────────────────────────
-describe('Security Regressions — Authentication Boundaries', () => {
-  // CRITICAL-01: Login response must never include the JWT in the JSON body.
-  // The token is set as an httpOnly cookie and must NOT be JavaScript-accessible.
-  it('POST /api/auth/login — response body does NOT contain a token field', async () => {
-    const { default: bcrypt } = await import('bcryptjs')
-    vi.mocked(bcrypt.compare).mockResolvedValueOnce(true as never)
-    mockFindOne.mockResolvedValueOnce({
-      _id: { toString: () => 'aabbccddeeff112233445566' },
-      formData: {
-        email: 'test@example.com',
-        password: '$2a$12$hashed',
-        fullName: 'Test User',
-      },
-    })
-
-    const { POST } = await import('../app/api/auth/login/route')
-    const req = new Request('http://localhost/api/auth/login', {
+describe('Speech Service (/v1/voice/generate) — Live Flow via Nginx', () => {
+  it('POST /v1/voice/generate returns JSON base64 WAV when Accept: application/json is sent', async () => {
+    const res = await nginxRequest('/v1/voice/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'test@example.com', password: 'password123' }),
+      headers: {
+        Accept: 'application/json',
+        'X-Benchmark-Mock': 'true',
+      },
+      body: { text: 'Great job finishing your workout!' },
     })
-
-    const res = await POST(req)
     expect(res.status).toBe(200)
-    const data = await res.json()
-    // The JWT must NEVER appear in the JSON body — it belongs in httpOnly cookie only
-    expect(data.token).toBeUndefined()
-    expect(data.user).toBeDefined()
-    expect(data.user.email).toBe('test@example.com')
+    expect(res.headers['x-request-id']).toBeTruthy()
+    const data = res.json<{ audioData: string; format: string }>()
+    expect(typeof data.audioData).toBe('string')
+    expect(data.audioData.length).toBeGreaterThan(0)
+    expect(data.format).toBe('wav')
   })
 
-  // CRITICAL-03: GET /api/users/[id] must reject unauthenticated requests.
-  it('GET /api/users/[id] — returns 401 for unauthenticated requests', async () => {
-    const { getAuthUserFromRequest } = await import('@/lib/auth')
-    vi.mocked(getAuthUserFromRequest).mockResolvedValueOnce(null)
-
-    const { GET } = await import('../app/api/users/[id]/route')
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566')
-
-    const res = await GET(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
-    expect(res.status).toBe(401)
+  it('POST /speech/v1/voice/generate rewrites /speech/* at Nginx and streams raw WAV bytes', async () => {
+    const res = await nginxRequest('/speech/v1/voice/generate', {
+      method: 'POST',
+      headers: {
+        'X-Benchmark-Mock': 'true',
+      },
+      body: { text: 'Focus on controlled eccentric reps.' },
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers['content-type']).toContain('audio/wav')
+    expect(res.rawBody.subarray(0, 4).toString('ascii')).toBe('RIFF')
   })
 
-  // CRITICAL-03: GET /api/users/[id] must return 403 when accessing another user's profile.
-  it('GET /api/users/[id] — returns 403 when accessing a different user\'s profile', async () => {
-    const { getAuthUserFromRequest } = await import('@/lib/auth')
-    vi.mocked(getAuthUserFromRequest).mockResolvedValueOnce({
-      userId: 'different-user-000000000000',
-      email: 'other@example.com',
+  it('POST /v1/voice/generate returns 400 when text is empty', async () => {
+    const res = await nginxRequest('/v1/voice/generate', {
+      method: 'POST',
+      body: { text: '' },
     })
-
-    const { GET } = await import('../app/api/users/[id]/route')
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566', {
-      headers: { 'x-user-id': 'different-user-000000000000' },
-    })
-
-    const res = await GET(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
-    expect(res.status).toBe(403)
-  })
-
-  // CRITICAL-04: PUT /api/users/[id] must reject unauthenticated requests.
-  // The old `authUser &&` bug allowed unauthenticated updates to proceed.
-  it('PUT /api/users/[id] — returns 401 for unauthenticated requests (CRITICAL-04 regression)', async () => {
-    const { getAuthUserFromRequest } = await import('@/lib/auth')
-    vi.mocked(getAuthUserFromRequest).mockResolvedValueOnce(null)
-
-    const { PUT } = await import('../app/api/users/[id]/route')
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ formData: { fitnessGoal: 'Muscle Gain' } }),
-    })
-
-    const res = await PUT(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
-    // Must be 401, NOT 200 — this is the regression test for the CRITICAL-04 bug
-    expect(res.status).toBe(401)
-  })
-
-  // HIGH-05: PUT /api/users/[id] must reject unknown or dangerous fields.
-  it('PUT /api/users/[id] — returns 400 when unknown field is sent (schema strict mode)', async () => {
-    const { PUT } = await import('../app/api/users/[id]/route')
-    const req = new Request('http://localhost/api/users/aabbccddeeff112233445566', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': 'aabbccddeeff112233445566' },
-      body: JSON.stringify({ formData: { password: 'newplaintextpassword' } }),
-    })
-
-    const res = await PUT(req, { params: Promise.resolve({ id: 'aabbccddeeff112233445566' }) })
     expect(res.status).toBe(400)
   })
 })

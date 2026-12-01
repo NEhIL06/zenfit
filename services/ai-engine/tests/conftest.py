@@ -14,6 +14,7 @@ from app.core.circuit_breaker import mistral_breaker, gemini_breaker, pollinatio
 from app.services.redis_service import redis_service
 from app.services.redis_vss_service import redis_vss_service
 from app.services.queue_publisher import queue_publisher
+from app.services.job_store import job_store
 
 
 @pytest.fixture(scope="session")
@@ -39,6 +40,8 @@ def reset_in_memory_state():
     redis_service._memory_cache.clear()
     redis_vss_service._test_vectors.clear()
     queue_publisher.memory_queue.clear()
+    job_store._memory_jobs.clear()
+    job_store._memory_plans.clear()
     if redis_service.client:
         try:
             for k in redis_service.client.keys("idempotency:*"):
@@ -49,6 +52,8 @@ def reset_in_memory_state():
     redis_service._memory_cache.clear()
     redis_vss_service._test_vectors.clear()
     queue_publisher.memory_queue.clear()
+    job_store._memory_jobs.clear()
+    job_store._memory_plans.clear()
     if redis_service.client:
         try:
             for k in redis_service.client.keys("idempotency:*"):

@@ -69,6 +69,16 @@ class UnauthorizedError(ZenFitException):
         )
 
 
+class ForbiddenError(ZenFitException):
+    def __init__(self, message: str = "Access to requested resource is forbidden"):
+        super().__init__(
+            error="FORBIDDEN",
+            message=message,
+            code="FORBIDDEN",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+
 class IdempotencyConflictError(ZenFitException):
     def __init__(self, message: str = "An identical operation is currently being processed or was completed."):
         super().__init__(
@@ -86,4 +96,24 @@ class QueuePublishError(ZenFitException):
             message=message,
             code="QUEUE_ERROR",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+
+class IdempotencyStoreUnavailableError(ZenFitException):
+    def __init__(self, message: str = "Distributed idempotency store is unavailable"):
+        super().__init__(
+            error="SERVICE_UNAVAILABLE",
+            message=message,
+            code="IDEMPOTENCY_STORE_UNAVAILABLE",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+
+class NotFoundError(ZenFitException):
+    def __init__(self, message: str = "Requested resource was not found"):
+        super().__init__(
+            error="NOT_FOUND",
+            message=message,
+            code="NOT_FOUND",
+            status_code=status.HTTP_404_NOT_FOUND,
         )

@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -28,6 +29,9 @@ type Config struct {
 	AuthServiceURL   string
 	AIEngineURL      string
 	SpeechServiceURL string
+
+	// Internal Boundary Security
+	InternalSecret   string
 
 	// Rate Limiting Configuration
 	RateLimitEnabled bool
@@ -63,6 +67,7 @@ func Load() (*Config, error) {
 		AuthServiceURL:   getEnv("AUTH_SERVICE_URL", "http://localhost:3001"),
 		AIEngineURL:      getEnv("AI_ENGINE_URL", "http://localhost:8000"),
 		SpeechServiceURL: getEnv("SPEECH_SERVICE_URL", "http://localhost:8081"),
+		InternalSecret:   getEnv("INTERNAL_SHARED_SECRET", "zenfit_internal_secret_key_change_in_prod"),
 
 		RateLimitEnabled: getEnvAsBool("RATE_LIMIT_ENABLED", true),
 		GlobalRateLimit:  getEnvAsInt("RATE_LIMIT_GLOBAL", 100),
@@ -70,6 +75,41 @@ func Load() (*Config, error) {
 		AuthRateLimit:    getEnvAsInt("RATE_LIMIT_AUTH", 10),
 		CRUDRateLimit:    getEnvAsInt("RATE_LIMIT_CRUD", 60),
 	}, nil
+}
+
+const (
+	defaultDevJWTSecret      = "default_zenfit_jwt_secret_dev_key_32chars_min"
+	defaultDevInternalSecret = "zenfit_internal_secret_key_change_in_prod"
+)
+
+// Validate enforces fail-closed production startup checks for secrets and required infra URLs.
+func (c *Config) Validate() error {
+	if !strings.EqualFold(c.Environment, "production") {
+		return nil
+	}
+
+	var errs []string
+
+	hasRSA := strings.TrimSpace(c.JWTPublicKey) != "" || strings.TrimSpace(c.JWTPublicKeyPath) != ""
+	hasStrongJWT := len(c.JWTSecret) >= 32 &&
+		c.JWTSecret != defaultDevJWTSecret &&
+		c.JWTSecret != "your-super-secret-jwt-key-here-minimum-32-characters"
+	if !hasRSA && !hasStrongJWT {
+		errs = append(errs, "JWT_PUBLIC_KEY/JWT_PUBLIC_KEY_PATH or non-default JWT_SECRET (>= 32 chars) is required")
+	}
+
+	if len(c.InternalSecret) < 16 || c.InternalSecret == defaultDevInternalSecret {
+		errs = append(errs, "INTERNAL_SHARED_SECRET must be >= 16 chars and non-default")
+	}
+
+	if strings.TrimSpace(c.RedisURL) == "" || strings.Contains(c.RedisURL, "localhost") || strings.Contains(c.RedisURL, "127.0.0.1") {
+		errs = append(errs, "REDIS_URL must be non-empty and non-localhost in production")
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("production configuration invalid: %s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func getEnv(key, defaultVal string) string {

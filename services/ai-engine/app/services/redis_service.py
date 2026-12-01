@@ -9,6 +9,7 @@ import time
 from typing import Optional, Any, Dict
 import redis
 from app.config import settings
+from app.core.errors import IdempotencyStoreUnavailableError
 from app.core.logger import logger
 
 
@@ -43,12 +44,19 @@ class RedisService:
                 self._client = None
         return self._client
 
+    def _mark_disconnected(self, err: Exception) -> None:
+        """Resets the cached Redis client and triggers reconnect cooldown."""
+        self._client = None
+        self._last_failed_attempt = time.time()
+        logger.warning(f"[RedisService] Redis connection lost ({err}); entering {self._cooldown_sec}s cooldown.")
+
     def ping(self) -> bool:
         """Checks if live Redis server is reachable."""
         try:
             c = self.client
             return bool(c and c.ping())
-        except Exception:
+        except Exception as e:
+            self._mark_disconnected(e)
             return False
 
     def get_cache(self, key: str) -> Optional[str]:
@@ -57,7 +65,7 @@ class RedisService:
             if self.client:
                 return self.client.get(key)
         except Exception as e:
-            logger.warning(f"[RedisService] get_cache error: {e}")
+            self._mark_disconnected(e)
 
         # In-memory fallback
         item = self._memory_cache.get(key)
@@ -74,7 +82,7 @@ class RedisService:
                 self.client.set(key, value, ex=ttl)
                 return True
         except Exception as e:
-            logger.warning(f"[RedisService] set_cache error: {e}")
+            self._mark_disconnected(e)
 
         # In-memory fallback
         self._memory_cache[key] = {
@@ -93,7 +101,7 @@ class RedisService:
                     deleted = self.client.delete(*keys)
                     return deleted
         except Exception as e:
-            logger.warning(f"[RedisService] clear_pattern error: {e}")
+            self._mark_disconnected(e)
 
         # In-memory fallback
         keys_to_del = [k for k in self._memory_cache if fnmatch.fnmatch(k, pattern)]
@@ -104,7 +112,9 @@ class RedisService:
 
     def acquire_idempotency_lock(self, user_id: str, idempotency_key: str, ttl: int = 120) -> bool:
         """Acquires a distributed lock using SET NX EX.
-        Implements Section 10.3 Distributed Idempotency to prevent duplicate LLM jobs.
+        When Redis is unreachable:
+        - If settings.IDEMPOTENCY_FAIL_CLOSED is True, raises IdempotencyStoreUnavailableError (503).
+        - Otherwise fails open to a process-local in-memory lock with a warning log.
         """
         lock_key = f"idempotency:plan:{user_id}:{idempotency_key}"
         try:
@@ -113,8 +123,16 @@ class RedisService:
                 acquired = self.client.set(lock_key, "PENDING", nx=True, ex=ttl)
                 return bool(acquired)
         except Exception as e:
-            logger.warning(f"[RedisService] acquire_idempotency_lock error: {e}")
+            self._mark_disconnected(e)
 
+        if settings.IDEMPOTENCY_FAIL_CLOSED:
+            raise IdempotencyStoreUnavailableError(
+                "Redis is unavailable and IDEMPOTENCY_FAIL_CLOSED is enabled."
+            )
+
+        logger.warning(
+            "[RedisService] Redis unavailable during idempotency check; falling back to per-process in-memory lock."
+        )
         # In-memory fallback
         now = time.time()
         existing = self._memory_cache.get(lock_key)
@@ -122,6 +140,16 @@ class RedisService:
             return False
         self._memory_cache[lock_key] = {"value": "PENDING", "expires_at": now + ttl}
         return True
+
+    def release_idempotency_lock(self, user_id: str, idempotency_key: str) -> None:
+        """Releases an idempotency lock (e.g. if enqueueing failed after lock acquisition)."""
+        lock_key = f"idempotency:plan:{user_id}:{idempotency_key}"
+        self._memory_cache.pop(lock_key, None)
+        try:
+            if self.client:
+                self.client.delete(lock_key)
+        except Exception as e:
+            self._mark_disconnected(e)
 
     def publish_event(self, user_id: str, payload: Dict[str, Any]) -> int:
         """Publishes an event to the user's private Redis channel (events:{userId}).
@@ -135,7 +163,7 @@ class RedisService:
                 logger.info(f"[RedisService] Published to {channel} ({subscribers} active subscribers): {payload.get('type')}")
                 return subscribers
         except Exception as e:
-            logger.error(f"[RedisService] Failed to publish event to {channel}: {e}")
+            self._mark_disconnected(e)
         return 0
 
 

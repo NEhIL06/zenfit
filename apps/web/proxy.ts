@@ -70,7 +70,7 @@ export async function proxy(request: NextRequest) {
   if (
     pathname.startsWith('/_next') ||
     pathname.startsWith('/static') ||
-    pathname.includes('.') ||
+    (!pathname.startsWith('/api') && pathname.includes('.')) ||
     isPublicRoute(pathname, request.method)
   ) {
     return NextResponse.next()

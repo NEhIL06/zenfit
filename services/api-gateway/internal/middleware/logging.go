@@ -2,10 +2,12 @@ package middleware
 
 import (
 	"encoding/json"
-	"log"
 	"net/http"
+	"os"
 	"time"
 )
+
+var gatewayLogOut = os.Stdout
 
 type responseWriterInterceptor struct {
 	http.ResponseWriter
@@ -47,23 +49,32 @@ func RequestLogger(next http.Handler) http.Handler {
 		reqID, _ := r.Context().Value(RequestIDKey).(string)
 		userID, _ := r.Context().Value(UserIDKey).(string)
 
+		level := "INFO"
+		if interceptor.statusCode >= 500 {
+			level = "ERROR"
+		} else if interceptor.statusCode >= 400 {
+			level = "WARN"
+		}
+
 		logEntry := map[string]interface{}{
-			"timestamp":    time.Now().UTC().Format(time.RFC3339Nano),
-			"method":       r.Method,
-			"path":         r.URL.Path,
-			"status":       interceptor.statusCode,
-			"durationMs":   float64(duration.Microseconds()) / 1000.0,
-			"bytesWritten": interceptor.bytesWritten,
-			"clientIp":     ExtractClientIP(r),
-			"requestId":    reqID,
+			"timestamp":     time.Now().UTC().Format(time.RFC3339Nano),
+			"level":         level,
+			"service":       "api-gateway",
+			"method":        r.Method,
+			"path":          r.URL.Path,
+			"status":        interceptor.statusCode,
+			"duration_ms":   float64(duration.Microseconds()) / 1000.0,
+			"bytes_written": interceptor.bytesWritten,
+			"client_ip":     ExtractClientIP(r),
+			"request_id":    reqID,
 		}
 
 		if userID != "" {
-			logEntry["userId"] = userID
+			logEntry["user_id"] = userID
 		}
 
 		if bytes, err := json.Marshal(logEntry); err == nil {
-			log.Println(string(bytes))
+			_, _ = gatewayLogOut.Write(append(bytes, '\n'))
 		}
 	})
 }

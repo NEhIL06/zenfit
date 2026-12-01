@@ -77,12 +77,18 @@ export async function verifyToken(tokenStr: string): Promise<VerifiedClaims> {
   if (alg === "RS256") {
     payload = jwt.verify(tokenStr, km.publicKeyPem, {
       algorithms: ["RS256"],
+      issuer: "zenfit-auth-service",
+      audience: "zenfit-ecosystem",
     } as VerifyOptions)
   } else if (alg === "HS256") {
-    // Legacy migration fallback (ADR 15.13)
-    payload = jwt.verify(tokenStr, config.jwtSecret, {
-      algorithms: ["HS256"],
-    } as VerifyOptions)
+    // Legacy migration fallback (ADR 15.13): disabled in production unless explicit opt-in
+    if (process.env.ALLOW_HS256_FALLBACK === "true" || config.environment !== "production") {
+      payload = jwt.verify(tokenStr, config.jwtSecret, {
+        algorithms: ["HS256"],
+      } as VerifyOptions)
+    } else {
+      throw new Error("HS256 tokens are disabled in production; RS256 asymmetric signatures required")
+    }
   } else {
     throw new Error(`Unsupported token algorithm: ${alg}`)
   }

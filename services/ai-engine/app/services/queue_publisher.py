@@ -78,13 +78,20 @@ class QueuePublisher:
         except Exception:
             return False
 
-    def enqueue_plan_job(self, job_id: str, user_id: str, details: Dict[str, Any]) -> bool:
+    def enqueue_plan_job(
+        self,
+        job_id: str,
+        user_id: str,
+        details: Dict[str, Any],
+        request_id: str = "",
+    ) -> bool:
         """Enqueues a workout and diet plan generation job to q.plans.
         Returns in < 20ms to allow immediate HTTP 202 Accepted response.
         """
         payload = {
             "job_id": job_id,
             "user_id": user_id,
+            "request_id": request_id,
             "details": details,
             "retry_count": 0,
             "enqueued_at": time.time(),
@@ -94,12 +101,15 @@ class QueuePublisher:
         # In test environment, immediately enqueue to memory queue for fast, deterministic unit testing
         if settings.ENVIRONMENT == "test":
             self.memory_queue.append(payload)
-            logger.info(f"[QueuePublisher] Test mode: Enqueued job {job_id} in memory queue")
+            logger.info(f"[QueuePublisher] Test mode: Enqueued job {job_id} in memory queue", extra={"job_id": job_id})
             return True
 
         try:
             channel = self._get_channel()
             if channel:
+                headers: Dict[str, Any] = {"retry_count": 0}
+                if request_id:
+                    headers["x-request-id"] = request_id
                 channel.basic_publish(
                     exchange="",
                     routing_key=settings.PLAN_QUEUE,
@@ -107,15 +117,18 @@ class QueuePublisher:
                     properties=pika.BasicProperties(
                         delivery_mode=2,  # Persistent message on disk
                         content_type="application/json",
-                        correlation_id=job_id,
+                        correlation_id=request_id or job_id,
                         user_id=None,
-                        headers={"retry_count": 0},
+                        headers=headers,
                     ),
                 )
-                logger.info(f"[QueuePublisher] Successfully published job {job_id} for user {user_id} to RabbitMQ {settings.PLAN_QUEUE}")
+                logger.info(
+                    f"[QueuePublisher] Successfully published job {job_id} for user {user_id} to RabbitMQ {settings.PLAN_QUEUE}",
+                    extra={"job_id": job_id},
+                )
                 return True
         except Exception as e:
-            logger.error(f"[QueuePublisher] RabbitMQ publish failed ({e}). Falling back to in-memory queue.")
+            logger.error(f"[QueuePublisher] RabbitMQ publish failed ({e}). Falling back to in-memory queue.", extra={"job_id": job_id})
 
         # Fallback to memory queue for dev / offline testing
         self.memory_queue.append(payload)
