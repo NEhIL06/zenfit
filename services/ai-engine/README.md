@@ -96,7 +96,7 @@ flowchart TD
     ConfidenceGate -->|No: Score < 0.65| LadderRouter{"PHASE 2: Adaptive Re-Retrieval Ladder\nRetry Attempt Counter"}
 
     subgraph AdaptiveLadder["Adaptive Self-Reflective Re-Retrieval Ladder"]
-        LadderRouter -->|Attempt 1 (Retry = 0)| Round1Rewrite["Round 1: Vocabulary & MeSH Taxonomy Shift\nTranslates slang to NSCA/MeSH clinical terms\n(e.g., winged scapula -> serratus anterior activation)"]
+        LadderRouter -->|"Attempt 1 (Retry = 0)"| Round1Rewrite["Round 1: Vocabulary & MeSH Taxonomy Shift\nTranslates slang to NSCA/MeSH clinical terms\n(e.g., winged scapula -> serratus anterior activation)"]
         Round1Rewrite --> CheckCacheR1{"Redis VSS Cache Check\non Canonical Query?"}
         CheckCacheR1 -->|HIT| BypassRetrieval
         CheckCacheR1 -->|MISS| RerunChroma1["Rerun Parallel Hybrid Search on ChromaDB"]
@@ -356,7 +356,7 @@ flowchart TD
     ConfidenceGate -->|No: Score < 0.65| LadderRouter{"PHASE 2: Adaptive Re-Retrieval Ladder\nRetry Attempt Counter"}
 
     subgraph AdaptiveLadder["Adaptive Self-Reflective Re-Retrieval Ladder"]
-        LadderRouter -->|Attempt 1 (Retry = 0)| Round1Rewrite["Round 1: Vocabulary & MeSH Taxonomy Shift\nTranslates slang to NSCA/MeSH clinical terms\n(e.g., winged scapula -> serratus anterior activation)"]
+        LadderRouter -->|"Attempt 1 (Retry = 0)"| Round1Rewrite["Round 1: Vocabulary & MeSH Taxonomy Shift\nTranslates slang to NSCA/MeSH clinical terms\n(e.g., winged scapula -> serratus anterior activation)"]
         Round1Rewrite --> CheckCacheR1{"Redis VSS Cache Check\non Canonical Query?"}
         CheckCacheR1 -->|HIT| BypassRetrieval
         CheckCacheR1 -->|MISS| RerunChroma1["Rerun Parallel Hybrid Search on ChromaDB"]
@@ -451,7 +451,7 @@ flowchart TD
         CircuitBreaker -->|Closed / Normal| GeminiTTS["Primary: Gemini TTS<br/>gemini-2.5-flash-preview-tts<br/>Raw 24kHz 16-bit PCM"]
         GeminiTTS --> SyncPool["sync.Pool Zero-Allocation<br/>pcmToWav() RIFF Header Container"]
         
-        GeminiTTS -->|Failures >= 5 / Timeout| Trip["Trip Breaker to OPEN<br/>(60s Cooldown)"]
+        GeminiTTS -->|"Failures >= 5 / Timeout"| Trip["Trip Breaker to OPEN<br/>(60s Cooldown)"]
         Trip --> PollinationsTTS
         CircuitBreaker -->|Open / Tripped| PollinationsTTS["Fallback: Pollinations TTS<br/>ElevenLabs Model / Nova Voice<br/>MP3 Audio Buffer (< 2s)"]
         
